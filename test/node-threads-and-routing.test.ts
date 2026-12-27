@@ -118,6 +118,9 @@ function quietSession(polls: PollRequest[] = []): EventsSession {
     async readThread() {
       return { available: false };
     },
+    async waitThread() {
+      return { available: false, reason: "unsupported" };
+    },
     async listThreads() {
       return { available: false };
     },
@@ -298,6 +301,9 @@ test("auto-unregister records the run and auto-enroll waits for a new one", asyn
     },
     async readThread() {
       return { available: false };
+    },
+    async waitThread() {
+      return { available: false, reason: "unsupported" };
     },
     async listThreads() {
       listed += 1;
@@ -670,6 +676,9 @@ test("retryable outbox failures stay pending until the attempt cap", async () =>
     },
     async readThread() {
       return { available: false };
+    },
+    async waitThread() {
+      return { available: false, reason: "unsupported" };
     },
     async listThreads() {
       return { available: false };
@@ -1298,6 +1307,9 @@ test("idle cycles with zero registrations still drain pending outbox rows", asyn
     },
     async readThread() {
       return { available: false };
+    },
+    async waitThread() {
+      return { available: false, reason: "unsupported" };
     },
     async listThreads() {
       return { available: false };

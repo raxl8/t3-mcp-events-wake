@@ -22,7 +22,10 @@ import {
   type EventsSession,
   type ThreadListResult,
   type ThreadReadResult,
+  type ThreadWaitInput,
+  type ThreadWaitResult,
 } from "../src/session.ts";
+import { requestThreadWait, type ToolResult } from "../src/tool-call.ts";
 
 export type RpcCall = {
   method: string;
@@ -128,6 +131,17 @@ export class JsonRpcEventsSession implements EventsSession {
       if (error instanceof ReauthRequiredError) throw error;
       return { available: false };
     }
+  }
+
+  waitThread(input: ThreadWaitInput): Promise<ThreadWaitResult> {
+    return requestThreadWait(
+      {
+        listTools: async () => (await this.rpc("tools/list", {})) as { tools?: Array<{ name?: string }> },
+        callTool: async (params) => (await this.rpc("tools/call", params)) as ToolResult,
+        mapError: (error) => (error instanceof Error ? error : new Error("json-rpc error")),
+      },
+      input,
+    );
   }
 
   async listThreads(input: {

@@ -9,6 +9,7 @@ export const EVENTS_LIST_METHOD = "events/list";
 export const EVENTS_POLL_METHOD = "events/poll";
 export const THREAD_READ_TOOL = "t3_thread_read";
 export const THREAD_LIST_TOOL = "t3_thread_list";
+export const THREAD_WAIT_TOOL = "t3_thread_wait";
 
 export type PollArguments = {
   projectIds?: string[];

@@ -4,7 +4,9 @@ import { iso, type Clock } from "../clock.ts";
 import {
   allows,
   ingestEvent,
+  isChildThread,
   isPollEventType,
+  readLineage,
   wakesFromSnapshot,
   type PollEvent,
   type PollEventType,
@@ -221,7 +223,8 @@ export class SyncEngine {
       this.logLine(`unknown event type=${ingress.eventType} thread=${ingress.threadId} not forwarded`);
       return;
     }
-    if (ingress.disposition !== "wake") return;
+    // The Worker does not hold settled threads, so child activity has nothing to recheck.
+    if (ingress.disposition === "ignore" || ingress.disposition === "child_activity") return;
     const now = iso(this.clock);
     this.store.transaction(() => {
       const registration =
@@ -245,6 +248,7 @@ export class SyncEngine {
     const threadId = asString(data.threadId);
     const environmentId = asString(data.environmentId) ?? config.environmentId;
     if (!threadId || !environmentId) return;
+    if (!config.includeSubagentChildren && isChildThread({ threadId, ...readLineage(data) })) return;
     const already = this.store
       .listRegistrations()
       .some((row) => row.environmentId === environmentId && row.threadId === threadId);
@@ -437,7 +441,8 @@ export class SyncEngine {
         this.logLine(`unknown event type=${ingress.eventType} thread=${ingress.threadId} not forwarded`);
         continue;
       }
-      if (ingress.disposition === "wake") found.push({ wake: ingress.wake, registration: ingress.registration });
+      if (ingress.disposition === "ignore" || ingress.disposition === "child_activity") continue;
+      found.push({ wake: ingress.wake, registration: ingress.registration });
     }
     return this.store.transaction(() => {
       const rows = this.store.listRegistrations();
@@ -468,6 +473,7 @@ export class SyncEngine {
     const queued: Array<{ wake: Wake; target: string | null }> = [];
     const updates: Registration[] = [];
     for (const registration of this.store.listRegistrations()) {
+      if (!this.live().includeSubagentChildren && isChildThread(registration)) continue;
       if (onlyUnsnapshotted && registration.snapshotted) continue;
       if (!allowsSnapshot(this.live().whitelist, registration)) continue;
       const read = await session.readThread({
@@ -476,6 +482,10 @@ export class SyncEngine {
       });
       if (!read.available) {
         this.logLine("thread snapshot skipped, t3_thread_read is unavailable");
+        continue;
+      }
+      if (!this.live().includeSubagentChildren && isChildThread({ ...read.view, threadId: registration.threadId })) {
+        updates.push(runningRegistration(registration, read.view));
         continue;
       }
       const found = wakesFromSnapshot(registration, read.view, now);
@@ -539,6 +549,7 @@ export class SyncEngine {
           const candidate = { ...thread, environmentId };
           if (!environmentId || !candidate.threadId) continue;
           if (!enrollmentMatches(rules, candidate) || !enrollmentVisible(this.live().whitelist, candidate)) continue;
+          if (!this.live().includeSubagentChildren && isChildThread(candidate)) continue;
           const already = existing.some(
             (row) => row.environmentId === environmentId && row.threadId === candidate.threadId,
           );

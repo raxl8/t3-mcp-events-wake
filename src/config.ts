@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 
 import {
   isReceiverKind,
@@ -52,11 +52,26 @@ export type Config = {
   drainBudgetMs?: number;
   circuitFailureThreshold?: number;
   maxFailuresPerHour?: number;
+  bridgeWakeFilter?: BridgeWakeFilter;
+  filteredLogPath?: string | null;
+  pollMaxIntervalMs?: number;
+  snapshotWakeMaxAgeMs?: number;
+  workstreamWaitTimeoutMs?: number;
+  workstreamRecheckIntervalMs?: number;
+  workstreamMaxProbeFailures?: number;
 };
+
+export type BridgeWakeFilter = "all" | "meaningful";
 
 export const DEFAULT_DRAIN_BUDGET_MS = 10_000;
 export const DEFAULT_CIRCUIT_FAILURE_THRESHOLD = 5;
 export const DEFAULT_MAX_FAILURES_PER_HOUR = 60;
+export const DEFAULT_BRIDGE_WAKE_FILTER = "all" as const;
+export const DEFAULT_POLL_MAX_INTERVAL_MS = 60_000;
+export const DEFAULT_SNAPSHOT_WAKE_MAX_AGE_MS = 30 * 60_000;
+export const DEFAULT_WORKSTREAM_WAIT_TIMEOUT_MS = 100;
+export const DEFAULT_WORKSTREAM_RECHECK_INTERVAL_MS = 0;
+export const DEFAULT_WORKSTREAM_MAX_PROBE_FAILURES = 3;
 
 export type ConfigEnv = Record<string, string | undefined>;
 
@@ -155,6 +170,13 @@ type FileConfig = {
   drainBudgetMs?: number;
   circuitFailureThreshold?: number;
   maxFailuresPerHour?: number;
+  bridgeWakeFilter?: unknown;
+  filteredLogPath?: unknown;
+  pollMaxIntervalMs?: number;
+  snapshotWakeMaxAgeMs?: number;
+  workstreamWaitTimeoutMs?: number;
+  workstreamRecheckIntervalMs?: number;
+  workstreamMaxProbeFailures?: number;
 };
 
 const TARGET_NAME = /^[A-Za-z0-9_-]{1,64}$/;
@@ -301,6 +323,10 @@ export function loadConfig(env: ConfigEnv, options?: { cwd?: string }): Config {
     0,
     65_535,
   );
+  const databasePath = resolvePath(
+    cwd,
+    firstString(env.DATABASE_PATH, file.databasePath, join("data", "wake.sqlite")),
+  );
   return {
     t3McpUrl: firstString(env.T3_MCP_URL, file.t3McpUrl, ""),
     oauthTokenPath: resolvePath(
@@ -318,10 +344,7 @@ export function loadConfig(env: ConfigEnv, options?: { cwd?: string }): Config {
     webhookSecret,
     webhookKind,
     webhookChatId,
-    databasePath: resolvePath(
-      cwd,
-      firstString(env.DATABASE_PATH, file.databasePath, join("data", "wake.sqlite")),
-    ),
+    databasePath,
     registryPath: resolvePath(
       cwd,
       firstString(env.REGISTRY_PATH, file.registryPath, join("data", "registry.json")),
@@ -441,7 +464,68 @@ export function loadConfig(env: ConfigEnv, options?: { cwd?: string }): Config {
       1,
       10_000,
     ),
+    bridgeWakeFilter: readBridgeWakeFilter(env, file),
+    filteredLogPath: readFilteredLogPath(cwd, env, file, databasePath),
+    pollMaxIntervalMs: readBounded(
+      "BRIDGE_MAX_POLL_MS",
+      env.BRIDGE_MAX_POLL_MS,
+      file.pollMaxIntervalMs,
+      DEFAULT_POLL_MAX_INTERVAL_MS,
+      0,
+      86_400_000,
+    ),
+    snapshotWakeMaxAgeMs: readBounded(
+      "BRIDGE_SNAPSHOT_WAKE_MAX_AGE_MS",
+      env.BRIDGE_SNAPSHOT_WAKE_MAX_AGE_MS,
+      file.snapshotWakeMaxAgeMs,
+      DEFAULT_SNAPSHOT_WAKE_MAX_AGE_MS,
+      0,
+      2_592_000_000,
+    ),
+    workstreamWaitTimeoutMs: readBounded(
+      "WORKSTREAM_WAIT_TIMEOUT_MS",
+      env.WORKSTREAM_WAIT_TIMEOUT_MS,
+      file.workstreamWaitTimeoutMs,
+      DEFAULT_WORKSTREAM_WAIT_TIMEOUT_MS,
+      1,
+      5_000,
+    ),
+    workstreamRecheckIntervalMs: readBounded(
+      "WORKSTREAM_RECHECK_INTERVAL_MS",
+      env.WORKSTREAM_RECHECK_INTERVAL_MS,
+      file.workstreamRecheckIntervalMs,
+      DEFAULT_WORKSTREAM_RECHECK_INTERVAL_MS,
+      0,
+      300_000,
+    ),
+    workstreamMaxProbeFailures: readBounded(
+      "WORKSTREAM_MAX_PROBE_FAILURES",
+      env.WORKSTREAM_MAX_PROBE_FAILURES,
+      file.workstreamMaxProbeFailures,
+      DEFAULT_WORKSTREAM_MAX_PROBE_FAILURES,
+      1,
+      50,
+    ),
   };
+}
+
+function readBridgeWakeFilter(env: ConfigEnv, file: FileConfig): BridgeWakeFilter {
+  const fromEnv = env.BRIDGE_WAKE_FILTER;
+  const value = fromEnv !== undefined && fromEnv.trim() !== "" ? fromEnv.trim() : file.bridgeWakeFilter;
+  if (value === undefined) return DEFAULT_BRIDGE_WAKE_FILTER;
+  if (value === "all" || value === "meaningful") return value;
+  throw new Error(`BRIDGE_WAKE_FILTER must be all or meaningful, received ${String(value)}`);
+}
+
+function readFilteredLogPath(cwd: string, env: ConfigEnv, file: FileConfig, databasePath: string): string | null {
+  const value = env.BRIDGE_FILTERED_LOG ?? file.filteredLogPath;
+  if (value === undefined) {
+    return databasePath === ":memory:" ? null : join(dirname(databasePath), "filtered.log");
+  }
+  if (value === null) return null;
+  if (typeof value !== "string") throw new Error("filteredLogPath must be a string or null");
+  const path = value.trim();
+  return path === "" || path === "off" ? null : resolvePath(cwd, path);
 }
 
 function pickString(values: Array<string | undefined>, fallback: string): string {

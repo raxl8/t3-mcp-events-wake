@@ -125,6 +125,7 @@ function view(overrides?: Partial<ThreadReadView>): ThreadReadView {
     activeRunId: "run-1",
     pendingRequestCount: 0,
     pendingRequests: [],
+    pendingQuestionRequestIds: [],
     recentRuns: [],
     ...overrides,
   };
@@ -157,6 +158,9 @@ function quietSession(poll: EventsSession["poll"]): EventsSession {
     poll,
     async readThread() {
       return { available: false };
+    },
+    async waitThread() {
+      return { available: false, reason: "unsupported" };
     },
     async listThreads() {
       return { available: false };
@@ -325,6 +329,9 @@ test("a transient thread read does not mark bootstrap done and a later read can"
       reads += 1;
       if (reads === 1) throw new TransientError("mcp session transport failure");
       return { available: false };
+    },
+    async waitThread() {
+      return { available: false, reason: "unsupported" };
     },
     async listThreads() {
       return { available: false };
@@ -702,6 +709,9 @@ test("compensate re-reads the registration after the snapshot await", async () =
       if (!current) throw new Error("missing registration");
       store.upsertRegistration({ ...current, chatId: "kept" });
       return { available: true, view: view() };
+    },
+    async waitThread() {
+      return { available: false, reason: "unsupported" };
     },
     async listThreads() {
       return { available: false };

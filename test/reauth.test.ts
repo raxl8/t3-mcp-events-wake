@@ -202,6 +202,9 @@ test("successful auth bookkeeping and a successful connect clear reauth state", 
       async readThread() {
         return { available: false };
       },
+      async waitThread() {
+        return { available: false, reason: "unsupported" };
+      },
       async listThreads() {
         return { available: false };
       },

@@ -70,7 +70,7 @@ Boolean flags accept `1`, `true`, and `yes`. Any other string is false. Comma li
 | `POLL_MIN_INTERVAL_MS` | Floor for that wait. Default 1000 |
 | `POLL_MAX_EVENTS` | Page size passed to `events/poll`. Default 50 |
 | `POLL_MAX_AGE_MS` | Optional `maxAgeMs`. Omit it to leave the field off the request |
-| `INCLUDE_SUBAGENT_CHILDREN` | Default false. Subagent children are dropped unless this is true |
+| `INCLUDE_SUBAGENT_CHILDREN` | Default false. Subagent and delegated-task threads are not enrolled, read, or forwarded unless this is true. A user fork is not a child |
 | `MAX_SENDS_PER_HOUR` | Send cap. Default 60 |
 | `WEBHOOK_TARGETS` | Optional JSON object of named targets. Replaces `webhookTargets` from the file when set and non-empty |
 | `WEBHOOK_TARGET_BY_PROJECT` | Optional `projectId=target` pairs |
@@ -84,6 +84,13 @@ Boolean flags accept `1`, `true`, and `yes`. Any other string is false. Comma li
 | `STARTUP_RECONNECT_MAX_ATTEMPTS` | Extra connects after a transient failure when stdin is not a terminal. Default 5. `0` disables them |
 | `REAUTH_ALERT_ENABLED` | POST one `daemon.reauth_required` wake on HTTP 401 or 403. Default false |
 | `RETENTION_DAYS` | Delete accepted outbox rows, and their inbox rows, older than this many days. Default 30. Pending, sending, and failed rows stay. Node accepts `1` to `3650`. `0` is rejected here. Only the Cloudflare Worker accepts `0`, which prunes accepted rows older than the current time |
+| `BRIDGE_WAKE_FILTER` | `all` or `meaningful`. `meaningful` drops a `pr.watch_wake` unless its summary says opened or merged, or it contains `NEEDS ALEXIAN`. Default `all` |
+| `BRIDGE_FILTERED_LOG` | JSON lines file for dropped wakes. Default `filtered.log` beside the database. `off` disables it |
+| `BRIDGE_MAX_POLL_MS` | Ceiling for the wait between polls, whatever `nextPollMs` or `POLL_INTERVAL_MS` says. Default 60000. `0` disables it |
+| `BRIDGE_SNAPSHOT_WAKE_MAX_AGE_MS` | A settled run that a snapshot finds later than this after it ended is recorded without a wake. Default 1800000. `0` disables the limit |
+| `WORKSTREAM_WAIT_TIMEOUT_MS` | `timeoutMs` passed to `t3_thread_wait`. Default 100 |
+| `WORKSTREAM_RECHECK_INTERVAL_MS` | Minimum gap between checks of one held thread. Default 0, which checks every cycle |
+| `WORKSTREAM_MAX_PROBE_FAILURES` | Failed checks in a row before a held turn is delivered without proof. Default 3 |
 
 Webhook URL precedence is `GROK_BOT_WEBHOOK_URL`, then `WEBHOOK_URL`, then the config file. Secret precedence is `GROK_BOT_WEBHOOK_SECRET`, then `GROK_BOT_WEBHOOK_SECRET_FILE`, then `WEBHOOK_SECRET`, then `WEBHOOK_SECRET_FILE`, then the config file's secret file, then the config file's secret string.
 

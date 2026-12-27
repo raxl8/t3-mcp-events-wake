@@ -8,6 +8,7 @@ import {
   isPollEventType,
   type PollEventType,
   type Registration,
+  type SettledWake,
   type Wake,
 } from "./domain.ts";
 import { isNoticeClass } from "./notice.ts";
@@ -31,6 +32,7 @@ export type OutboxRow = {
   webhookTarget: string | null;
   attempts: number;
   lastError: string | null;
+  settleChecked: boolean;
 };
 
 export type OutboxCounts = {
@@ -47,6 +49,28 @@ export type RetiredThread = {
   retiredAt: string;
 };
 
+/** A settled thread whose delegated work is not proven settled yet. */
+export type HeldWorkstream = {
+  /** Names this hold. A thread that is unregistered and registered again gets a new one. */
+  holdId: string;
+  environmentId: string;
+  threadId: string;
+  runId: string | null;
+  triggerRunId: string;
+  lastSeenRunId: string | null;
+  triggerWake: SettledWake;
+  /** Turns this hold already accounts for. Its one wake answers for them too. */
+  coveredWakes: SettledWake[];
+  heldSince: string;
+  lastCheckedAt: string;
+  probeFailures: number;
+  lastReason: string | null;
+};
+
+export type MalformedHeld = { threadId: string; runId: string | null; triggerRunId: string; error: string };
+
+export type OnMalformedHeld = (row: MalformedHeld) => void;
+
 export type CursorView = {
   eventType: PollEventType;
   cursor: string | null;
@@ -62,6 +86,69 @@ function numberValue(row: Row, key: string): number {
   const value = row[key];
   return typeof value === "number" ? value : Number(value ?? 0);
 }
+
+function isRecord(value: unknown): value is Row {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isText(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+function isTurnNotice(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return value.class === "coding_round_incomplete" || (value.class === "coding_round_finished" && isText(value.prUrl));
+}
+
+function settledWakeError(raw: unknown): string | null {
+  if (!isRecord(raw)) return "wake is not an object";
+  if (!isText(raw.dedupKey)) return "wake has no dedupKey";
+  const body = raw.body;
+  if (!isRecord(body)) return "wake has no body";
+  if (body.eventType !== "thread.run_settled") return "wake is not a settled turn";
+  for (const key of ["environmentId", "threadId", "runId", "occurredAt"]) {
+    if (!isText(body[key])) return `wake body has no ${key}`;
+  }
+  if (body.source !== "events" && body.source !== "snapshot") return "wake body has a bad source";
+  for (const key of ["eventId", "projectId"]) {
+    if (body[key] !== null && typeof body[key] !== "string") return `wake body has a bad ${key}`;
+  }
+  if (typeof body.outcome !== "string" || !isOutcome(body.outcome)) return "wake body has a bad outcome";
+  if (!isTurnNotice(body.notice)) return "wake body has a bad notice";
+  return null;
+}
+
+type ParsedWake = { ok: true; wake: SettledWake } | { ok: false; error: string };
+
+function readSettledWake(raw: unknown): ParsedWake {
+  const error = settledWakeError(raw);
+  return error === null ? { ok: true, wake: raw as SettledWake } : { ok: false, error };
+}
+
+export function parseStoredSettledWake(rawJson: string): ParsedWake {
+  try {
+    return readSettledWake(JSON.parse(rawJson));
+  } catch {
+    return { ok: false, error: "wake is not valid JSON" };
+  }
+}
+
+function parseCoveredWakes(rawJson: string): { wakes: SettledWake[]; error: string | null } {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(rawJson);
+  } catch {
+    return { wakes: [], error: "covered wakes are not valid JSON" };
+  }
+  if (!Array.isArray(raw)) return { wakes: [], error: "covered wakes are not a list" };
+  const wakes = raw.map(readSettledWake).flatMap((entry) => (entry.ok ? [entry.wake] : []));
+  const dropped = raw.length - wakes.length;
+  return { wakes, error: dropped > 0 ? `dropped ${dropped} invalid covered wakes` : null };
+}
+
+// Live wakes go out ahead of snapshot recovery, whatever order they were queued in.
+const LIVE_FIRST = `CASE WHEN NOT json_valid(body_json) THEN 0
+  WHEN json_extract(body_json, '$.source') = 'snapshot' THEN 1 ELSE 0 END, id`;
 
 const DAY_MS = 86_400_000;
 
@@ -184,6 +271,31 @@ export class Store {
         settled_run_id TEXT,
         PRIMARY KEY (environment_id, thread_id, run_key)
       );
+      CREATE TABLE IF NOT EXISTS held_workstream (
+        environment_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        run_key TEXT NOT NULL,
+        trigger_run_id TEXT NOT NULL,
+        last_seen_run_id TEXT,
+        trigger_wake_json TEXT NOT NULL,
+        held_since TEXT NOT NULL,
+        last_checked_at TEXT NOT NULL,
+        probe_failures INTEGER NOT NULL DEFAULT 0,
+        last_reason TEXT,
+        covered_wakes_json TEXT NOT NULL DEFAULT '[]',
+        hold_id TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (environment_id, thread_id, run_key)
+      );
+      CREATE TABLE IF NOT EXISTS held_workstream_quarantine (
+        id INTEGER PRIMARY KEY,
+        environment_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        run_key TEXT NOT NULL,
+        trigger_run_id TEXT NOT NULL,
+        raw_json TEXT NOT NULL,
+        error TEXT NOT NULL,
+        quarantined_at TEXT NOT NULL
+      );
     `);
     this.ensureColumn("registration", "last_notice_class", "ALTER TABLE registration ADD COLUMN last_notice_class TEXT");
     this.ensureColumn("registration", "chat_id", "ALTER TABLE registration ADD COLUMN chat_id TEXT");
@@ -199,6 +311,22 @@ export class Store {
     this.ensureColumn("registration", "settled_run_id", "ALTER TABLE registration ADD COLUMN settled_run_id TEXT");
     this.ensureColumn("outbox", "webhook_target", "ALTER TABLE outbox ADD COLUMN webhook_target TEXT");
     this.ensureColumn("outbox", "next_attempt_at", "ALTER TABLE outbox ADD COLUMN next_attempt_at TEXT");
+    this.ensureColumn(
+      "outbox",
+      "settle_checked",
+      "ALTER TABLE outbox ADD COLUMN settle_checked INTEGER NOT NULL DEFAULT 0",
+    );
+    this.ensureColumn(
+      "held_workstream",
+      "covered_wakes_json",
+      "ALTER TABLE held_workstream ADD COLUMN covered_wakes_json TEXT NOT NULL DEFAULT '[]'",
+    );
+    this.ensureColumn(
+      "held_workstream",
+      "hold_id",
+      "ALTER TABLE held_workstream ADD COLUMN hold_id TEXT NOT NULL DEFAULT ''",
+    );
+    this.db.exec("UPDATE held_workstream SET hold_id = lower(hex(randomblob(16))) WHERE hold_id = ''");
   }
 
   private ensureColumn(table: string, name: string, ddl: string): void {
@@ -333,14 +461,25 @@ export class Store {
       .run(eventType, cursor, updatedAt);
   }
 
-  acceptWake(wake: Wake, acceptedAt: string, webhookTarget: string | null = null): boolean {
-    const eventId = wake.body.eventId;
-    if (eventId) {
-      const existing = this.db.prepare("SELECT 1 AS hit FROM inbox WHERE event_id = ?").get(eventId) as
-        | Row
-        | undefined;
-      if (existing) return false;
-    }
+  /** Set in the cursor transaction so a crash before snapshot recovery does not lose the gap. */
+  setGapPending(pending: boolean): void {
+    this.setMeta("gap_pending", pending ? "1" : "0");
+  }
+
+  isGapPending(): boolean {
+    return this.getMeta("gap_pending") === "1";
+  }
+
+  hasInboxDedupKey(dedupKey: string): boolean {
+    return this.db.prepare("SELECT 1 AS hit FROM inbox WHERE dedup_key = ?").get(dedupKey) !== undefined;
+  }
+
+  /** Record a wake in the inbox without queueing a delivery. */
+  rememberWake(wake: Wake, acceptedAt: string): void {
+    this.insertInbox(wake, acceptedAt);
+  }
+
+  private insertInbox(wake: Wake, acceptedAt: string): boolean {
     const inserted = this.db
       .prepare(
         `INSERT OR IGNORE INTO inbox (
@@ -348,7 +487,7 @@ export class Store {
          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
-        eventId,
+        wake.body.eventId,
         wake.dedupKey,
         wake.body.eventType,
         wake.body.source,
@@ -357,20 +496,46 @@ export class Store {
         wake.body.requestId,
         acceptedAt,
       );
-    if (inserted.changes !== 1) return false;
+    return inserted.changes === 1;
+  }
+
+  /** `settleChecked` marks a settle that passed the workstream check, which the stale-snapshot drop skips. */
+  acceptWake(
+    wake: Wake,
+    acceptedAt: string,
+    webhookTarget: string | null = null,
+    settleChecked = false,
+  ): boolean {
+    const eventId = wake.body.eventId;
+    if (eventId) {
+      const existing = this.db.prepare("SELECT 1 AS hit FROM inbox WHERE event_id = ?").get(eventId) as
+        | Row
+        | undefined;
+      if (existing) return false;
+    }
+    if (!this.insertInbox(wake, acceptedAt)) return false;
     this.db
       .prepare(
-        `INSERT INTO outbox (dedup_key, event_id, body_json, state, attempts, created_at, updated_at, webhook_target)
-         VALUES (?, ?, ?, 'pending', 0, ?, ?, ?)`,
+        `INSERT INTO outbox (
+           dedup_key, event_id, body_json, state, attempts, created_at, updated_at, webhook_target, settle_checked
+         ) VALUES (?, ?, ?, 'pending', 0, ?, ?, ?, ?)`,
       )
-      .run(wake.dedupKey, eventId, JSON.stringify(wake.body), acceptedAt, acceptedAt, webhookTarget);
+      .run(
+        wake.dedupKey,
+        eventId,
+        JSON.stringify(wake.body),
+        acceptedAt,
+        acceptedAt,
+        webhookTarget,
+        settleChecked ? 1 : 0,
+      );
     return true;
   }
 
   pendingOutbox(limit: number): OutboxRow[] {
     const rows = this.db
       .prepare(
-        `SELECT id, dedup_key, body_json, webhook_target, attempts, last_error FROM outbox
+        `SELECT id, dedup_key, body_json, webhook_target, attempts, last_error, settle_checked FROM outbox
          WHERE state = 'pending' ORDER BY id LIMIT ?`,
       )
       .all(limit) as Row[];
@@ -387,7 +552,7 @@ export class Store {
           `SELECT id FROM outbox
            WHERE (state = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
               OR (state = 'sending' AND updated_at <= ?)
-           ORDER BY id
+           ORDER BY ${LIVE_FIRST}
            LIMIT ?`,
         )
         .all(nowIso, leaseBefore, limit) as Row[];
@@ -398,8 +563,8 @@ export class Store {
       const placeholders = ids.map(() => "?").join(", ");
       const rows = this.db
         .prepare(
-          `SELECT id, dedup_key, body_json, webhook_target, attempts, last_error FROM outbox
-           WHERE id IN (${placeholders}) ORDER BY id`,
+          `SELECT id, dedup_key, body_json, webhook_target, attempts, last_error, settle_checked FROM outbox
+           WHERE id IN (${placeholders}) ORDER BY ${LIVE_FIRST}`,
         )
         .all(...ids) as Row[];
       return rows.map((row) => this.outboxFromRow(row));
@@ -446,7 +611,7 @@ export class Store {
   failedOutbox(limit: number, id?: number): OutboxRow[] {
     const rows = this.db
       .prepare(
-        `SELECT id, dedup_key, body_json, webhook_target, attempts, last_error FROM outbox
+        `SELECT id, dedup_key, body_json, webhook_target, attempts, last_error, settle_checked FROM outbox
          WHERE state = 'failed' AND (? IS NULL OR id = ?)
          ORDER BY id LIMIT ?`,
       )
@@ -462,6 +627,7 @@ export class Store {
       webhookTarget: text(row, "webhook_target"),
       attempts: numberValue(row, "attempts"),
       lastError: text(row, "last_error"),
+      settleChecked: numberValue(row, "settle_checked") === 1,
     };
   }
 
@@ -621,12 +787,116 @@ export class Store {
   }
 
   removeRegistration(environmentId: string, threadId: string, runId: string | null): boolean {
-    const result = this.db
+    return this.transaction(() => {
+      this.clearHeldWorkstream(environmentId, threadId, runId);
+      const result = this.db
+        .prepare(
+          "DELETE FROM registration WHERE environment_id = ? AND thread_id = ? AND run_key = ?",
+        )
+        .run(environmentId, threadId, runId ?? "");
+      return result.changes === 1;
+    });
+  }
+
+  upsertHeldWorkstream(entry: HeldWorkstream): void {
+    this.db
       .prepare(
-        "DELETE FROM registration WHERE environment_id = ? AND thread_id = ? AND run_key = ?",
+        `INSERT INTO held_workstream (
+           environment_id, thread_id, run_key, trigger_run_id, last_seen_run_id, trigger_wake_json,
+           held_since, last_checked_at, probe_failures, last_reason, covered_wakes_json, hold_id
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(environment_id, thread_id, run_key) DO UPDATE SET
+           trigger_run_id = excluded.trigger_run_id,
+           last_seen_run_id = COALESCE(excluded.last_seen_run_id, held_workstream.last_seen_run_id),
+           trigger_wake_json = excluded.trigger_wake_json,
+           last_checked_at = excluded.last_checked_at,
+           probe_failures = excluded.probe_failures,
+           last_reason = excluded.last_reason,
+           covered_wakes_json = excluded.covered_wakes_json,
+           hold_id = excluded.hold_id`,
       )
+      .run(
+        entry.environmentId,
+        entry.threadId,
+        entry.runId ?? "",
+        entry.triggerRunId,
+        entry.lastSeenRunId,
+        JSON.stringify(entry.triggerWake),
+        entry.heldSince,
+        entry.lastCheckedAt,
+        entry.probeFailures,
+        entry.lastReason,
+        JSON.stringify(entry.coveredWakes),
+        entry.holdId,
+      );
+  }
+
+  /** A row that cannot be read moves to `held_workstream_quarantine` and is reported instead of returned. */
+  getHeldWorkstream(
+    environmentId: string,
+    threadId: string,
+    runId: string | null,
+    onMalformed?: OnMalformedHeld,
+  ): HeldWorkstream | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM held_workstream WHERE environment_id = ? AND thread_id = ? AND run_key = ?")
+      .get(environmentId, threadId, runId ?? "") as Row | undefined;
+    return row ? this.heldFromRow(row, onMalformed) : undefined;
+  }
+
+  listHeldWorkstreams(onMalformed?: OnMalformedHeld): HeldWorkstream[] {
+    const rows = this.db.prepare("SELECT * FROM held_workstream ORDER BY held_since, thread_id").all() as Row[];
+    return rows.flatMap((row) => this.heldFromRow(row, onMalformed) ?? []);
+  }
+
+  hasHeldWorkstreams(): boolean {
+    return this.db.prepare("SELECT 1 AS hit FROM held_workstream LIMIT 1").get() !== undefined;
+  }
+
+  clearHeldWorkstream(environmentId: string, threadId: string, runId: string | null): boolean {
+    const result = this.db
+      .prepare("DELETE FROM held_workstream WHERE environment_id = ? AND thread_id = ? AND run_key = ?")
       .run(environmentId, threadId, runId ?? "");
     return result.changes === 1;
+  }
+
+  private heldFromRow(row: Row, onMalformed?: OnMalformedHeld): HeldWorkstream | undefined {
+    const environmentId = text(row, "environment_id") ?? "";
+    const threadId = text(row, "thread_id") ?? "";
+    const runId = text(row, "run_key") || null;
+    const triggerRunId = text(row, "trigger_run_id") ?? "";
+    const rawJson = String(row.trigger_wake_json);
+    const parsed = parseStoredSettledWake(rawJson);
+    if (!parsed.ok) {
+      this.transaction(() => {
+        this.db
+          .prepare(
+            `INSERT INTO held_workstream_quarantine (
+               environment_id, thread_id, run_key, trigger_run_id, raw_json, error, quarantined_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(environmentId, threadId, runId ?? "", triggerRunId, rawJson, parsed.error, new Date().toISOString());
+        this.clearHeldWorkstream(environmentId, threadId, runId);
+      });
+      onMalformed?.({ threadId, runId, triggerRunId, error: `quarantined, ${parsed.error}` });
+      return undefined;
+    }
+    const covered = parseCoveredWakes(String(row.covered_wakes_json));
+    if (covered.error) onMalformed?.({ threadId, runId, triggerRunId, error: covered.error });
+    return {
+      holdId: text(row, "hold_id") ?? "",
+      environmentId,
+      threadId,
+      runId,
+      triggerRunId,
+      lastSeenRunId: text(row, "last_seen_run_id"),
+      triggerWake: parsed.wake,
+      coveredWakes: covered.wakes,
+      heldSince: text(row, "held_since") ?? "",
+      lastCheckedAt: text(row, "last_checked_at") ?? "",
+      probeFailures: numberValue(row, "probe_failures"),
+      lastReason: text(row, "last_reason"),
+    };
   }
 
   listRegistrations(): Registration[] {

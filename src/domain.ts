@@ -16,6 +16,7 @@ import {
   type WatchNotice,
   type WatchOutcome,
 } from "./notice.ts";
+import { canonicalRunIdKey, sameRunId } from "./run-id.ts";
 
 export {
   INPUT_KINDS,
@@ -48,6 +49,8 @@ type BodyBase = {
   projectId: string | null;
   threadId: string;
   untrusted: true;
+  /** Set when the source event or thread asks for a named person. */
+  needsAlexian?: true;
 };
 
 export type RunSettledBody = BodyBase & {
@@ -119,6 +122,12 @@ export type Wake = {
   body: WebhookBody;
 };
 
+export type SettledWake = Wake & { body: RunSettledBody & WakeRouting };
+
+export function isSettledWake(wake: Wake): wake is SettledWake {
+  return wake.body.eventType === "thread.run_settled";
+}
+
 export type Registration = {
   environmentId: string;
   threadId: string;
@@ -149,7 +158,7 @@ export type Whitelist = {
 };
 
 export function settledDedupKey(threadId: string, runId: string): string {
-  return `settled:${threadId}:${runId}`;
+  return `settled:${threadId}:${canonicalRunIdKey(threadId, runId)}`;
 }
 
 export function inputDedupKey(threadId: string, requestId: string): string {
@@ -219,7 +228,8 @@ export type PollPage = {
 };
 
 export type Ingress =
-  | { disposition: "wake"; wake: Wake; registration: Registration }
+  | { disposition: "wake"; wake: Wake; registration: Registration; isChild?: true }
+  | { disposition: "child_activity"; parentThreadId: string; childThreadId: string }
   | { disposition: "ignore" }
   | { disposition: "unknown"; eventType: string; threadId: string };
 
@@ -236,6 +246,42 @@ function asString(value: unknown): string | null {
 
 function asBoolean(value: unknown): boolean {
   return value === true;
+}
+
+export const CHILD_THREAD_PREFIXES = ["thread:delegated-task:", "thread:subagent:"] as const;
+
+export type ThreadLineage = {
+  parentThreadId?: string | null;
+  relationshipToParent?: string | null;
+  delegatedFrom?: unknown;
+};
+
+function hasDelegatedFrom(value: unknown): boolean {
+  return (typeof value === "object" && value !== null) || (typeof value === "string" && value.length > 0);
+}
+
+/** Delegated-task and subagent threads. A user fork has a parent too, but is a top-level thread. */
+export function isChildThread(thread: { threadId: string } & ThreadLineage): boolean {
+  return (
+    CHILD_THREAD_PREFIXES.some((prefix) => thread.threadId.startsWith(prefix)) ||
+    thread.relationshipToParent === "subagent" ||
+    thread.relationshipToParent === "delegatedFrom" ||
+    hasDelegatedFrom(thread.delegatedFrom)
+  );
+}
+
+/** Lineage fields from the first record that has each one. Records may nest them under `lineage`. */
+export function readLineage(...sources: ReadonlyArray<Record<string, unknown> | undefined>): ThreadLineage {
+  const records = sources.flatMap((source) => (source ? [source, asRecord(source.lineage) ?? {}] : []));
+  const firstString = (key: string) => records.map((record) => asString(record[key])).find((value) => value !== null);
+  const parentThreadId = firstString("parentThreadId");
+  const relationshipToParent = firstString("relationshipToParent");
+  const delegatedFrom = records.map((record) => record.delegatedFrom).find(hasDelegatedFrom);
+  return {
+    ...(parentThreadId ? { parentThreadId } : {}),
+    ...(relationshipToParent ? { relationshipToParent } : {}),
+    ...(delegatedFrom === undefined ? {} : { delegatedFrom }),
+  };
 }
 
 const URL_FIELD_KEYS = new Set(["url", "link", "prUrl", "htmlUrl"]);
@@ -300,11 +346,99 @@ export function ingestEvent(input: {
     }
     return { disposition: "ignore" };
   }
-  if (asBoolean(data.isSubagentChild) && !input.includeSubagentChildren) {
-    return { disposition: "ignore" };
+  const threadId = asString(data.threadId);
+  const lineage = readLineage(data);
+  const isChild =
+    asBoolean(data.isSubagentChild) || (threadId !== null && isChildThread({ threadId, ...lineage }));
+  if (isChild) {
+    const childRegistered = threadId !== null && registeredThread(input.registrations, threadId);
+    if (input.claimedType === "thread.needs_input" && !(input.includeSubagentChildren && childRegistered)) {
+      const forwarded = childInputWake(input.event, data, lineage.parentThreadId ?? null, input);
+      if (forwarded) return forwarded;
+    }
+    if (!input.includeSubagentChildren) {
+      const parentThreadId = lineage.parentThreadId;
+      if (
+        input.claimedType === "thread.run_settled" &&
+        threadId !== null &&
+        parentThreadId &&
+        matchRegistration(input.registrations, input.whitelist, parentThreadId, null, "thread")
+      ) {
+        return { disposition: "child_activity", parentThreadId, childThreadId: threadId };
+      }
+      return { disposition: "ignore" };
+    }
   }
   if (input.claimedType === PR_WATCH_WAKE) return ingestWatch(input.event, data, input);
-  return ingestRequired(input.claimedType, input.event, data, input);
+  const ingress = ingestRequired(input.claimedType, input.event, data, input);
+  return isChild && ingress.disposition === "wake" ? { ...ingress, isChild: true } : ingress;
+}
+
+/** A question from a delegated child blocks its parent, so it wakes the registered parent. */
+function childInputWake(
+  event: PollEvent,
+  data: Record<string, unknown>,
+  parentThreadId: string | null,
+  input: { registrations: readonly Registration[]; whitelist: Whitelist },
+): Ingress | undefined {
+  if (!parentThreadId) return undefined;
+  const parent = matchRegistration(input.registrations, input.whitelist, parentThreadId, null, "thread");
+  const eventId = asString(event.eventId);
+  const occurredAt = asString(data.occurredAt) ?? asString(event.timestamp);
+  const requestId = asString(data.requestId);
+  const kind = asString(data.kind);
+  if (!parent || !eventId || !occurredAt || !requestId || !kind || !isInputKind(kind)) return undefined;
+  return {
+    disposition: "wake",
+    registration: parent,
+    wake: inputWake(parent, {
+      source: "events",
+      eventId,
+      occurredAt,
+      projectId: asString(data.projectId) ?? parent.projectId,
+      runId: null,
+      requestId,
+      kind,
+    }),
+  };
+}
+
+/** Without a request id the key cannot match a later event for the same request, which can wake again. */
+export function inputWake(
+  registration: Registration,
+  facts: {
+    source: WakeSource;
+    eventId: string | null;
+    occurredAt: string;
+    projectId: string | null;
+    runId: string | null;
+    requestId: string | null;
+    kind: InputKind;
+  },
+): Wake {
+  const { threadId, environmentId } = registration;
+  return {
+    dedupKey:
+      facts.requestId === null
+        ? snapshotInputDedupKey(threadId, facts.runId)
+        : inputDedupKey(threadId, facts.requestId),
+    body: {
+      schemaVersion: 1,
+      source: facts.source,
+      eventType: "thread.needs_input",
+      eventId: facts.eventId,
+      occurredAt: facts.occurredAt,
+      environmentId,
+      projectId: facts.projectId,
+      threadId,
+      runId: facts.runId,
+      requestId: facts.requestId,
+      outcome: null,
+      kind: facts.kind,
+      untrusted: true,
+      notice: classifyInput(facts.kind, facts.requestId),
+    },
+  };
 }
 
 function ingestRequired(
@@ -366,25 +500,15 @@ function ingestRequired(
     return {
       disposition: "wake",
       registration,
-      wake: {
-        dedupKey: inputDedupKey(threadId, requestId),
-        body: {
-          schemaVersion: 1,
-          source: "events",
-          eventType: "thread.needs_input",
-          eventId,
-          occurredAt,
-          environmentId: registration.environmentId,
-          projectId,
-          threadId,
-          runId,
-          requestId,
-          outcome: null,
-          kind: kindRaw,
-          untrusted: true,
-          notice: classifyInput(kindRaw, requestId),
-        },
-      },
+      wake: inputWake(registration, {
+        source: "events",
+        eventId,
+        occurredAt,
+        projectId,
+        runId,
+        requestId,
+        kind: kindRaw,
+      }),
     };
   }
   return { disposition: "ignore" };
@@ -447,7 +571,7 @@ export type ThreadListItem = {
   title: string | null;
   link: string | null;
   latestRunId: string | null;
-};
+} & ThreadLineage;
 
 export function parseThreadList(raw: unknown, fallbackEnvironmentId: string): ThreadListItem[] {
   const record = asRecord(raw);
@@ -472,6 +596,7 @@ export function parseThreadList(raw: unknown, fallbackEnvironmentId: string): Th
       title: asString(thread.title),
       link: asString(thread.link),
       latestRunId: asString(thread.latestRunId),
+      ...readLineage(thread, row),
     });
   }
   return items;
@@ -497,8 +622,14 @@ export type ThreadReadView = {
   activeRunId: string | null;
   pendingRequestCount: number;
   pendingRequests: PendingRequestView[];
+  pendingQuestionRequestIds: string[];
   recentRuns: ThreadRunView[];
-};
+} & ThreadLineage;
+
+function parseQuestionIds(...values: readonly unknown[]): string[] {
+  const ids = values.flatMap((value) => (Array.isArray(value) ? value : []));
+  return [...new Set(ids.filter((id): id is string => typeof id === "string" && id.length > 0))];
+}
 
 function parsePendingRequests(
   record: Record<string, unknown>,
@@ -540,6 +671,15 @@ export function parseThreadRead(raw: unknown): ThreadReadView | undefined {
     });
   }
   const pending = thread.pendingRequestCount;
+  const pendingRequests = parsePendingRequests(record, thread);
+  const pendingQuestionRequestIds = parseQuestionIds(
+    thread.pendingQuestionRequestIds,
+    record.pendingQuestionRequestIds,
+  );
+  for (const requestId of pendingQuestionRequestIds) {
+    if (pendingRequests.some((request) => request.requestId === requestId)) continue;
+    pendingRequests.push({ requestId, kind: "user_input" });
+  }
   return {
     projectId: asString(thread.projectId),
     title: asString(thread.title),
@@ -548,8 +688,10 @@ export function parseThreadRead(raw: unknown): ThreadReadView | undefined {
     latestRunId: asString(thread.latestRunId),
     activeRunId: asString(thread.activeRunId),
     pendingRequestCount: typeof pending === "number" && pending > 0 ? pending : 0,
-    pendingRequests: parsePendingRequests(record, thread),
+    pendingRequests,
+    pendingQuestionRequestIds,
     recentRuns,
+    ...readLineage(thread, record),
   };
 }
 
@@ -573,7 +715,8 @@ export function wakesFromSnapshot(
   const run = pickRun(registration, view);
   const runId = run?.runId ?? registration.runId ?? view.latestRunId ?? view.activeRunId;
   const wakes: Wake[] = [];
-  if (run && TERMINAL_RUN_STATUSES.has(run.status) && runId && runId !== registration.settledRunId) {
+  const recorded = runId !== null && registration.settledRunId !== null && sameRunId(runId, registration.settledRunId);
+  if (run && TERMINAL_RUN_STATUSES.has(run.status) && runId && !recorded) {
     const outcome = isOutcome(run.status) ? run.status : null;
     if (outcome) {
       const explicit = view.link ? [view.link] : [];
@@ -608,50 +751,12 @@ export function wakesFromSnapshot(
     view.pendingRequests.length > 0;
   if (waiting) {
     const projectId = view.projectId ?? registration.projectId;
-    if (view.pendingRequests.length > 0) {
-      for (const request of view.pendingRequests) {
-        wakes.push({
-          dedupKey: inputDedupKey(registration.threadId, request.requestId),
-          body: {
-            schemaVersion: 1,
-            source: "snapshot",
-            eventType: "thread.needs_input",
-            eventId: null,
-            occurredAt,
-            environmentId: registration.environmentId,
-            projectId,
-            threadId: registration.threadId,
-            runId,
-            requestId: request.requestId,
-            outcome: null,
-            kind: request.kind,
-            untrusted: true,
-            notice: classifyInput(request.kind, request.requestId),
-          },
-        });
-      }
-    } else {
-      // The snapshot has no request id, so this key cannot match a later input:
-      // event for the same pending request. That event can wake again.
-      wakes.push({
-        dedupKey: snapshotInputDedupKey(registration.threadId, runId),
-        body: {
-          schemaVersion: 1,
-          source: "snapshot",
-          eventType: "thread.needs_input",
-          eventId: null,
-          occurredAt,
-          environmentId: registration.environmentId,
-          projectId,
-          threadId: registration.threadId,
-          runId,
-          requestId: null,
-          outcome: null,
-          kind: "user_input",
-          untrusted: true,
-          notice: classifyInput("user_input", null),
-        },
-      });
+    const requests: Array<{ requestId: string | null; kind: InputKind }> =
+      view.pendingRequests.length > 0 ? view.pendingRequests : [{ requestId: null, kind: "user_input" }];
+    for (const request of requests) {
+      wakes.push(
+        inputWake(registration, { source: "snapshot", eventId: null, occurredAt, projectId, runId, ...request }),
+      );
     }
   }
   return wakes;

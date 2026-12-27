@@ -11,6 +11,10 @@ Do not edit by hand. `test/agent-text-contract.test.ts` fails when this file dri
 | `AUTO_ENROLL_PROJECT_IDS` | `src/cf/config.ts`, `src/config.ts` |
 | `AUTO_ENROLL_TITLE_PREFIXES` | `src/cf/config.ts`, `src/config.ts` |
 | `AUTO_UNREGISTER` | `src/cf/config.ts`, `src/config.ts` |
+| `BRIDGE_FILTERED_LOG` | `src/config.ts` |
+| `BRIDGE_MAX_POLL_MS` | `src/config.ts` |
+| `BRIDGE_SNAPSHOT_WAKE_MAX_AGE_MS` | `src/config.ts` |
+| `BRIDGE_WAKE_FILTER` | `src/config.ts` |
 | `CIRCUIT_FAILURE_THRESHOLD` | `src/config.ts` |
 | `CONFIG_PATH` | `src/config.ts` |
 | `DATABASE_PATH` | `src/config.ts` |
@@ -60,4 +64,7 @@ Do not edit by hand. `test/agent-text-contract.test.ts` fails when this file dri
 | `WHITELIST_RUN_IDS` | `src/cf/config.ts`, `src/config.ts` |
 | `WHITELIST_THREAD_IDS` | `src/cf/config.ts`, `src/config.ts` |
 | `WORKFLOW_RUN_IDS` | `src/cf/config.ts`, `src/config.ts` |
+| `WORKSTREAM_MAX_PROBE_FAILURES` | `src/config.ts` |
+| `WORKSTREAM_RECHECK_INTERVAL_MS` | `src/config.ts` |
+| `WORKSTREAM_WAIT_TIMEOUT_MS` | `src/config.ts` |
 | `XDG_CONFIG_HOME` | `src/service.ts` |

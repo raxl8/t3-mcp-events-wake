@@ -5,6 +5,8 @@ import {
   DEFAULT_CIRCUIT_FAILURE_THRESHOLD,
   DEFAULT_DRAIN_BUDGET_MS,
   DEFAULT_MAX_FAILURES_PER_HOUR,
+  DEFAULT_POLL_MAX_INTERVAL_MS,
+  DEFAULT_WORKSTREAM_RECHECK_INTERVAL_MS,
   defaultChannelConfig,
   resolveWebhookDelivery,
   type Config,
@@ -12,17 +14,19 @@ import {
 import {
   allows,
   ingestEvent,
+  isChildThread,
+  isSettledWake,
   wakesFromSnapshot,
+  type PollEventType,
   type Registration,
+  type SettledWake,
+  type ThreadReadView,
   type Wake,
-  type Whitelist,
 } from "./domain.ts";
 import {
   enrollmentConfigured,
   enrollmentMatches,
   enrollmentVisible,
-  selectWebhookTargetName,
-  shouldAutoUnregister,
   withRouting,
 } from "./policy.ts";
 import type { PollArguments, PollSelection } from "./protocol.ts";
@@ -37,13 +41,27 @@ import {
   type ThreadReadResult,
 } from "./session.ts";
 import {
+  allowsSnapshotRead,
+  evaluateHeldSettle,
+  holdSettle,
+  isHeld,
+  recheckHeldWorkstreams,
+  registrationKey,
+  retireIfDone,
+  sameRegistration,
+  targetFor,
+  type SettleContext,
+} from "./settle.ts";
+import {
   emptyRegistration,
   historyCutoff,
   nextRegistration,
   runningRegistration,
   SEND_WINDOW_MS,
+  type HeldWorkstream,
   type Store,
 } from "./store.ts";
+import { isFilteredWatch, isStaleSnapshotSettle, logFiltered, markNeedsAlexian } from "./wake-policy.ts";
 import { outboxDelayMs, postWake, type FetchLike, type PostWakeResult } from "./webhook.ts";
 
 type LoopInput = {
@@ -186,6 +204,23 @@ export function pollArguments(config: Config, registrations: readonly Registrati
   };
 }
 
+/**
+ * T3 drops a child's events when `threadIds` is set and does not name the
+ * child. While a thread is held, ask for every child question and let
+ * `ingestEvent` keep the ones whose parent is registered.
+ */
+export function pollArgumentsFor(
+  eventType: PollEventType,
+  config: Config,
+  registrations: readonly Registration[],
+  hasHeld: boolean,
+): PollArguments {
+  const base = pollArguments(config, registrations);
+  if (!hasHeld || eventType !== "thread.needs_input") return base;
+  const { threadIds: _threadIds, ...rest } = base;
+  return { ...rest, includeSubagentChildren: true };
+}
+
 function waitFor(pageMs: number | null, config: Config, hasMore: boolean): number {
   if (hasMore) {
     if (pageMs !== null && pageMs > 0 && pageMs <= 250) {
@@ -194,14 +229,16 @@ function waitFor(pageMs: number | null, config: Config, hasMore: boolean): numbe
     return 0;
   }
   const advised = pageMs ?? config.pollIntervalMs;
-  return Math.max(advised, config.pollMinIntervalMs);
+  const waitMs = Math.max(advised, config.pollMinIntervalMs);
+  const maxMs = config.pollMaxIntervalMs ?? DEFAULT_POLL_MAX_INTERVAL_MS;
+  return maxMs > 0 ? Math.min(waitMs, Math.max(maxMs, config.pollMinIntervalMs)) : waitMs;
 }
 
-function allowsSnapshotRead(whitelist: Whitelist, registration: Registration): boolean {
-  const environmentAndThread = allows({ ...whitelist, runIds: [] }, registration, registration.runId);
-  if (!environmentAndThread) return false;
-  if (registration.runId === null) return true;
-  return allows(whitelist, registration, registration.runId);
+/** While a thread is held, wake up in time to recheck it even if the server advises a long pause. */
+function capForHeld(waitMs: number, config: Config, store: Store): number {
+  if (!store.hasHeldWorkstreams()) return waitMs;
+  const intervalMs = config.workstreamRecheckIntervalMs ?? DEFAULT_WORKSTREAM_RECHECK_INTERVAL_MS;
+  return Math.min(waitMs, Math.max(intervalMs > 0 ? intervalMs : config.pollIntervalMs, config.pollMinIntervalMs));
 }
 
 function noteReady(ready: PollSelection, log: Logger): void {
@@ -263,14 +300,6 @@ async function reopen(
   }
 }
 
-function sameRegistration(left: Registration, right: Registration): boolean {
-  return (
-    left.environmentId === right.environmentId &&
-    left.threadId === right.threadId &&
-    left.runId === right.runId
-  );
-}
-
 export async function runCycles(input: LoopInput & { maxCycles: number }): Promise<void> {
   try {
     await runCyclesBody(input);
@@ -305,6 +334,22 @@ async function runCyclesBody(input: LoopInput & { maxCycles: number }): Promise<
   const cooled = createWakeCooldown();
   const guard = createDeliveryGuard(config);
   const cycleState: CycleState = {};
+  const settleContext = (): SettleContext => ({
+    config,
+    store,
+    clock,
+    log,
+    signal: input.signal,
+    session,
+    watch: watchMode,
+  });
+  // Threads already checked this cycle, which the check at the end of the cycle skips.
+  const checked = new Set<string>();
+  if ((await recheckHeldWorkstreams(settleContext(), { trigger: "startup", forceAll: true, checked })) > 0) {
+    if (input.signal?.aborted) return;
+    publish(config, store, iso(clock));
+    await drain(input, cooled, guard);
+  }
   for (let cycle = 0; cycle < input.maxCycles; cycle += 1) {
     if (input.signal?.aborted) return;
     await autoEnroll(input, session, cycleState, () => {
@@ -330,9 +375,19 @@ async function runCyclesBody(input: LoopInput & { maxCycles: number }): Promise<
       await compensate(input, fresh, true, cooled, session, watchMode, guard);
       if (input.signal?.aborted) return;
     }
+    if (store.isGapPending()) {
+      const deferred = await compensate(input, store.listRegistrations(), false, cooled, session, watchMode, guard);
+      if (input.signal?.aborted) return;
+      if (!deferred) store.setGapPending(false);
+    }
     let waitMs = config.pollIntervalMs;
-    const argumentsObject = pollArguments(config, store.listRegistrations());
     for (const eventType of pollTypes) {
+      const argumentsObject = pollArgumentsFor(
+        eventType,
+        config,
+        store.listRegistrations(),
+        store.hasHeldWorkstreams(),
+      );
       let cursor = store.getCursor(eventType);
       for (let pageIndex = 0; pageIndex < MAX_HAS_MORE; pageIndex += 1) {
         if (input.signal?.aborted) return;
@@ -342,13 +397,11 @@ async function runCyclesBody(input: LoopInput & { maxCycles: number }): Promise<
           watchMode = next.ready.watch;
         }, () => watchMode);
         if (page === undefined) return;
-        if (page.truncated) {
-          log.log(`truncated type=${eventType}`);
-          await compensate(input, store.listRegistrations(), false, cooled, session, watchMode, guard);
-        }
-        const now = iso(clock);
+        if (page.truncated) log.log(`truncated type=${eventType}`);
         const current = store.listRegistrations();
         const found: Array<{ wake: Wake; registration: Registration }> = [];
+        const settles: Array<{ wake: SettledWake; registration: Registration }> = [];
+        const activeParents = new Set<string>();
         for (const event of page.events) {
           const ingress = ingestEvent({
             claimedType: eventType,
@@ -361,26 +414,48 @@ async function runCyclesBody(input: LoopInput & { maxCycles: number }): Promise<
             log.log(`unknown event type=${ingress.eventType} thread=${ingress.threadId} not forwarded`);
             continue;
           }
-          if (ingress.disposition === "wake") {
-            found.push({ wake: ingress.wake, registration: ingress.registration });
+          if (ingress.disposition === "child_activity") {
+            activeParents.add(ingress.parentThreadId);
+            continue;
           }
+          if (ingress.disposition === "ignore") continue;
+          const { wake, registration } = ingress;
+          markNeedsAlexian(wake, event);
+          if (isSettledWake(wake) && !ingress.isChild) settles.push({ wake, registration });
+          else found.push({ wake, registration });
         }
+        // Each settle commits on its own before the cursor moves. After a crash the
+        // page is read again and the inbox drops what was already queued.
+        let settled = 0;
+        for (const item of settles) {
+          if (await settleLive(settleContext(), item.registration, item.wake, checked)) settled += 1;
+          if (input.signal?.aborted) return;
+        }
+        const now = iso(clock);
         const accepted = store.transaction(() => {
-          const rows = current.slice();
-          let count = 0;
+          const rows = store.listRegistrations();
+          let count = settled;
           for (const item of found) {
             const index = rows.findIndex((row) => sameRegistration(row, item.registration));
             const registration = index >= 0 ? rows[index] : item.registration;
             if (!registration) continue;
-            const routed = withRouting(item.wake, registration);
-            if (!store.acceptWake(routed, now, targetFor(config, registration, routed.body.projectId))) continue;
+            const filtered = isFilteredWatch(config, item.wake.body);
+            if (filtered) {
+              if (store.hasInboxDedupKey(item.wake.dedupKey)) continue;
+              store.rememberWake(item.wake, now);
+              logFiltered(config, now, item.wake.body, "routine pull request activity");
+            } else {
+              const routed = withRouting(item.wake, registration);
+              if (!store.acceptWake(routed, now, targetFor(config, registration, routed.body.projectId))) continue;
+            }
             const next = nextRegistration(registration, item.wake);
             store.upsertRegistration(next);
             retireIfDone(store, config, next, watchMode, log, now);
             if (index >= 0) rows[index] = next;
-            count += 1;
+            if (!filtered) count += 1;
           }
           store.saveCursor(eventType, page.cursor, now);
+          if (page.truncated) store.setGapPending(true);
           store.notePoll(now);
           return count;
         });
@@ -389,6 +464,23 @@ async function runCyclesBody(input: LoopInput & { maxCycles: number }): Promise<
           `poll type=${eventType} events=${page.events.length} accepted=${accepted} hasMore=${page.hasMore} truncated=${page.truncated}`,
         );
         await drain(input, cooled, guard);
+        if (page.truncated) {
+          // Live events on this page are already out. Now recover what the gap hid.
+          const deferred = await compensate(input, store.listRegistrations(), false, cooled, session, watchMode, guard);
+          if (input.signal?.aborted) return;
+          if (!deferred) store.setGapPending(false);
+        }
+        if (activeParents.size > 0) {
+          await recheckHeldWorkstreams(settleContext(), {
+            trigger: "child_activity",
+            forceAll: true,
+            threadIds: activeParents,
+            checked,
+          });
+          if (input.signal?.aborted) return;
+          publish(config, store, iso(clock));
+          await drain(input, cooled, guard);
+        }
         cursor = page.cursor;
         const delay = waitFor(page.nextPollMs, config, page.hasMore);
         if (page.hasMore) {
@@ -399,8 +491,34 @@ async function runCyclesBody(input: LoopInput & { maxCycles: number }): Promise<
         break;
       }
     }
-    await clock.sleep(waitMs, input.signal);
+    if ((await recheckHeldWorkstreams(settleContext(), { trigger: "periodic", forceAll: false, checked })) > 0) {
+      if (input.signal?.aborted) return;
+      publish(config, store, iso(clock));
+      await drain(input, cooled, guard);
+    }
+    checked.clear();
+    await clock.sleep(capForHeld(waitMs, config, store), input.signal);
   }
+}
+
+/** Check one live settled turn. Returns true when a wake was queued for it. */
+async function settleLive(
+  ctx: SettleContext,
+  matched: Registration,
+  wake: SettledWake,
+  checked: Set<string>,
+): Promise<boolean> {
+  const { store } = ctx;
+  if (store.hasInboxDedupKey(wake.dedupKey)) return false;
+  let registration = store.listRegistrations().find((row) => sameRegistration(row, matched));
+  if (!registration) {
+    // An earlier turn on this page can retire the thread. The later turn is still owed.
+    if (!store.getRetiredThread(matched.environmentId, matched.threadId)) return false;
+    registration = matched;
+    store.upsertRegistration(registration);
+  }
+  checked.add(registrationKey(registration));
+  return evaluateHeldSettle(ctx, holdSettle(store, registration, wake, iso(ctx.clock), ctx.log));
 }
 
 async function readPage(
@@ -440,7 +558,11 @@ async function readPage(
         recoveredStale = true;
         requestCursor = null;
         log.log(`stale cursor type=${eventType}`);
-        await compensate(input, input.store.listRegistrations(), false, cooled, current, watchOf(), guard);
+        input.store.setGapPending(true);
+        const rows = input.store.listRegistrations();
+        const deferred = await compensate(input, rows, false, cooled, current, watchOf(), guard);
+        if (input.signal?.aborted) return undefined;
+        if (!deferred) input.store.setGapPending(false);
         continue;
       }
       if (error instanceof TransientError && input.reconnect) {
@@ -453,35 +575,6 @@ async function readPage(
       throw error;
     }
   }
-}
-
-function targetFor(config: Config, registration: Registration, projectId: string | null): string | null {
-  return selectWebhookTargetName({
-    registrationTarget: registration.webhookTarget,
-    projectId: projectId ?? registration.projectId,
-    environmentId: registration.environmentId,
-    byProject: config.webhookTargetByProject,
-    byEnvironment: config.webhookTargetByEnvironment,
-  });
-}
-
-function retireIfDone(
-  store: Store,
-  config: Config,
-  registration: Registration,
-  watch: PollSelection["watch"],
-  log: Logger,
-  retiredAt: string,
-): void {
-  if (!shouldAutoUnregister({ enabled: config.autoUnregister, registration, watch })) return;
-  store.removeRegistration(registration.environmentId, registration.threadId, registration.runId);
-  store.recordRetiredThread(
-    registration.environmentId,
-    registration.threadId,
-    registration.settledRunId,
-    retiredAt,
-  );
-  log.log(`auto-unregister thread=${registration.threadId}`);
 }
 
 function pruneIfDue(input: LoopInput, state: CycleState): void {
@@ -533,6 +626,7 @@ async function autoEnroll(
       const candidate = { ...thread, environmentId };
       if (!environmentId || !candidate.threadId) continue;
       if (!enrollmentMatches(rules, candidate) || !enrollmentVisible(input.config.whitelist, candidate)) continue;
+      if (!input.config.includeSubagentChildren && isChildThread(candidate)) continue;
       const already = existing.some(
         (row) => row.environmentId === environmentId && row.threadId === candidate.threadId,
       );
@@ -566,6 +660,37 @@ async function autoEnroll(
   }
 }
 
+function isNewSettle(input: LoopInput, wake: SettledWake): boolean {
+  if (isStaleSnapshotSettle(input.config, wake.body, input.clock.now())) return false;
+  return !input.store.hasInboxDedupKey(wake.dedupKey);
+}
+
+function acceptSnapshotWakes(
+  input: LoopInput,
+  registration: Registration,
+  wakes: readonly Wake[],
+  view: ThreadReadView,
+  watch: PollSelection["watch"],
+  now: string,
+): void {
+  const { config, store } = input;
+  let next = registration;
+  for (const wake of wakes) {
+    if (isStaleSnapshotSettle(config, wake.body, input.clock.now())) {
+      if (!store.hasInboxDedupKey(wake.dedupKey)) {
+        store.rememberWake(wake, now);
+        logFiltered(config, now, wake.body, "stale snapshot, recorded without a wake");
+      }
+    } else {
+      const routed = withRouting(wake, registration);
+      store.acceptWake(routed, now, targetFor(config, registration, routed.body.projectId));
+    }
+    next = nextRegistration(next, wake, view);
+  }
+  store.upsertRegistration(next);
+  retireIfDone(store, config, next, watch, input.log, now);
+}
+
 async function compensate(
   input: LoopInput,
   registrations: readonly Registration[],
@@ -580,6 +705,7 @@ async function compensate(
   const reads: Array<{ registration: Registration; view: Parameters<typeof wakesFromSnapshot>[1] }> = [];
   for (const registration of registrations) {
     if (input.signal?.aborted) return deferred;
+    if (!input.config.includeSubagentChildren && isChildThread(registration)) continue;
     if (onlyUnsnapshotted && registration.snapshotted) continue;
     if (!allowsSnapshotRead(input.config.whitelist, registration)) continue;
     let read: ThreadReadResult;
@@ -603,32 +729,57 @@ async function compensate(
     }
     reads.push({ registration, view: read.view });
   }
-  input.store.transaction(() => {
-    const freshRows = input.store.listRegistrations();
+  const { config, store, log } = input;
+  const pending: Array<{ held: HeldWorkstream; view: ThreadReadView; deferRetire: boolean }> = [];
+  store.transaction(() => {
+    const freshRows = store.listRegistrations();
     for (const item of reads) {
-      const current =
-        freshRows.find((row) => sameRegistration(row, item.registration)) ?? item.registration;
+      const current = freshRows.find((row) => sameRegistration(row, item.registration)) ?? item.registration;
+      if (!config.includeSubagentChildren && isChildThread({ ...item.view, threadId: current.threadId })) {
+        store.upsertRegistration(runningRegistration(current, item.view));
+        continue;
+      }
       const found = wakesFromSnapshot(current, item.view, now);
-      const visible = found.filter((wake) => allows(input.config.whitelist, current, wake.body.runId));
-      if (visible.length === 0) {
-        if (found.length === 0) {
-          const next = runningRegistration(current, item.view);
-          input.store.upsertRegistration(next);
-          retireIfDone(input.store, input.config, next, watch, input.log, now);
+      for (const wake of found) markNeedsAlexian(wake, item.view);
+      const held = isHeld(store, current, log);
+      const visible = found.filter((wake) => allows(config.whitelist, current, wake.body.runId));
+      // A held thread already owes its settle. The recheck delivers it.
+      const wakes = held ? visible.filter((wake) => !isSettledWake(wake)) : visible;
+      if (wakes.length === 0) {
+        if (found.length === 0 || held) {
+          const refreshed = runningRegistration(current, item.view);
+          // The held turn already began the round this snapshot shows, so a watch that ended since then counts.
+          const next = held ? { ...refreshed, prWatchEnded: current.prWatchEnded } : refreshed;
+          store.upsertRegistration(next);
+          retireIfDone(store, config, next, watch, log, now);
         }
         continue;
       }
-      let next = current;
-      for (const wake of visible) {
-        const routed = withRouting(wake, current);
-        input.store.acceptWake(routed, now, targetFor(input.config, current, routed.body.projectId));
-        next = nextRegistration(next, wake, item.view);
+      const settle = wakes.find(isSettledWake);
+      if (settle && !isChildThread(current) && isNewSettle(input, settle)) {
+        const inputs = wakes.filter((wake) => wake !== settle);
+        const deferRetire = inputs.length > 0;
+        pending.push({ held: holdSettle(store, current, settle, now, log), view: item.view, deferRetire });
+        const row = store.listRegistrations().find((entry) => sameRegistration(entry, current)) ?? current;
+        // The question is stored first, while the hold keeps the thread registered.
+        if (deferRetire) {
+          acceptSnapshotWakes(input, row, inputs, item.view, watch, now);
+        } else {
+          const lastKnownStatus = row.lastKnownStatus === "unknown" ? "running" : row.lastKnownStatus;
+          store.upsertRegistration({ ...row, lastKnownStatus, snapshotted: true });
+        }
+        continue;
       }
-      input.store.upsertRegistration(next);
-      retireIfDone(input.store, input.config, next, watch, input.log, now);
+      acceptSnapshotWakes(input, current, wakes, item.view, watch, now);
     }
   });
-  publish(input.config, input.store, now);
+  if (pending.length > 0) await drain(input, cooled, guard);
+  const context: SettleContext = { config, store, clock: input.clock, log, signal: input.signal, session, watch };
+  for (const item of pending) {
+    await evaluateHeldSettle(context, item.held, { facts: item.view, deferRetire: item.deferRetire });
+    if (input.signal?.aborted) return deferred;
+  }
+  publish(config, store, iso(input.clock));
   await drain(input, cooled, guard);
   return deferred;
 }
@@ -668,6 +819,19 @@ async function drain(input: LoopInput, cooled: WakeCooldown, guard: DeliveryGuar
         input.store.acceptDuplicate(row.id, iso(input.clock));
         continue;
       }
+      let body: Wake["body"];
+      try {
+        body = JSON.parse(row.bodyJson) as Wake["body"];
+      } catch {
+        input.store.markOutbox(row.id, "failed", iso(input.clock), "bad outbox json");
+        continue;
+      }
+      if (!row.settleChecked && isStaleSnapshotSettle(input.config, body, nowMs)) {
+        // Queued by a version without the age guard.
+        input.store.acceptDuplicate(row.id, iso(input.clock));
+        logFiltered(input.config, iso(input.clock), body, "stale snapshot backlog");
+        continue;
+      }
       const deferral = guard.deferReason(key, nowMs);
       if (deferral) {
         input.store.deferOutbox(row.id, iso(input.clock), new Date(deferral.until).toISOString(), deferral.reason);
@@ -677,13 +841,6 @@ async function drain(input: LoopInput, cooled: WakeCooldown, guard: DeliveryGuar
         input.log.log("rate limit reached, outbox left pending");
         releaseClaimed(input.store, claimed.slice(index));
         return;
-      }
-      let body: Wake["body"];
-      try {
-        body = JSON.parse(row.bodyJson) as Wake["body"];
-      } catch {
-        input.store.markOutbox(row.id, "failed", iso(input.clock), "bad outbox json");
-        continue;
       }
       const delivery = resolveWebhookDelivery(input.config, row.webhookTarget);
       if (!delivery) {

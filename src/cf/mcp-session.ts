@@ -22,8 +22,16 @@ import {
   type ListedEventType,
   type PollRequest,
 } from "../protocol.ts";
-import { ReauthRequiredError, StaleCursorError, isStaleCursorMessage } from "../session.ts";
+import {
+  ReauthRequiredError,
+  StaleCursorError,
+  TransientError,
+  isStaleCursorMessage,
+  type ThreadWaitInput,
+  type ThreadWaitResult,
+} from "../session.ts";
 import { EVENTS_SUBSCRIBE_METHOD, EVENTS_UNSUBSCRIBE_METHOD } from "../subscribe.ts";
+import { requestThreadWait, toolPayload, type ToolResult } from "../tool-call.ts";
 import type { BridgeSession } from "./worker-core.ts";
 
 const looseResult = {
@@ -43,7 +51,7 @@ type RpcClient = {
   callTool(params: {
     name: string;
     arguments?: Record<string, unknown>;
-  }): Promise<{ structuredContent?: unknown; content?: Array<{ type?: string; text?: string }> }>;
+  }): Promise<ToolResult>;
   getProtocolEra?(): string | undefined;
   getDiscoverResult?(): { capabilities?: { extensions?: unknown } } | undefined;
   getServerCapabilities?(): { extensions?: unknown } | undefined;
@@ -95,7 +103,7 @@ function mapError(error: unknown): Error {
   if (UnauthorizedError.isInstance(error)) return new ReauthRequiredError(401);
   if (error instanceof Error && isStaleCursorMessage(error.message)) return new StaleCursorError();
   if (SdkHttpError.isInstance(error) && (error.status >= 500 || error.status === 408 || error.status === 429)) {
-    return new Error("mcp http transient failure");
+    return new TransientError("mcp http transient failure");
   }
   return error instanceof Error ? error : new Error("mcp request failed");
 }
@@ -107,20 +115,6 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 
 function optionalString(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
-}
-
-function toolPayload(result: {
-  structuredContent?: unknown;
-  content?: Array<{ type?: string; text?: string }>;
-}): unknown {
-  if (result.structuredContent !== undefined) return result.structuredContent;
-  const text = result.content?.find((block) => block.type === "text")?.text;
-  if (!text) return undefined;
-  try {
-    return JSON.parse(text) as unknown;
-  } catch {
-    return undefined;
-  }
 }
 
 class SdkBridgeSession implements BridgeSession {
@@ -195,6 +189,17 @@ class SdkBridgeSession implements BridgeSession {
       if (mapped instanceof ReauthRequiredError) throw mapped;
       return { available: false as const };
     }
+  }
+
+  waitThread(input: ThreadWaitInput): Promise<ThreadWaitResult> {
+    return requestThreadWait(
+      {
+        listTools: () => this.tools(),
+        callTool: (params) => this.client.callTool(params),
+        mapError: mapError,
+      },
+      input,
+    );
   }
 
   async readEnvironment(): Promise<{

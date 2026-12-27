@@ -1,5 +1,6 @@
 import type { Registration, Wake } from "./domain.ts";
 import { activityAfter, type Activity } from "./notice.ts";
+import { isSettledThreadStatus, sameRunId } from "./workstream.ts";
 
 export function emptyRegistration(input: {
   environmentId: string;
@@ -45,7 +46,7 @@ export function nextRegistration(
   let settledRunId = registration.settledRunId;
   let prWatchEnded = registration.prWatchEnded;
   if (wake.body.eventType === "thread.run_settled") {
-    if (settledRunId !== wake.body.runId) prWatchEnded = false;
+    if (settledRunId === null || !sameRunId(settledRunId, wake.body.runId)) prWatchEnded = false;
     settledRunId = wake.body.runId;
   } else if (wake.body.eventType === "thread.needs_input") {
     settledRunId = null;
@@ -68,19 +69,36 @@ export function nextRegistration(
   };
 }
 
-export function runningRegistration(registration: Registration, view: {
+type SnapshotFacts = {
   projectId: string | null;
   title: string | null;
   link: string | null;
-}): Registration {
-  return {
+  activeRunId?: string | null;
+  status?: string | null;
+  latestRunId?: string | null;
+};
+
+/** The thread moved past its recorded settle. A registration for one run ignores the thread's other runs. */
+function hasNewerRound(registration: Registration, view: SnapshotFacts): boolean {
+  if (registration.runId !== null) return false;
+  if (view.activeRunId) return true;
+  if (view.status && !isSettledThreadStatus(view.status)) return true;
+  return Boolean(
+    view.latestRunId && registration.settledRunId && !sameRunId(view.latestRunId, registration.settledRunId),
+  );
+}
+
+/** Refresh a registration from a snapshot that produced no wake. */
+export function runningRegistration(registration: Registration, view: SnapshotFacts): Registration {
+  const refreshed: Registration = {
     ...registration,
     projectId: view.projectId ?? registration.projectId,
     title: view.title ?? registration.title,
     link: view.link ?? registration.link,
-    lastKnownStatus:
-      registration.lastKnownStatus === "unknown" ? "running" : registration.lastKnownStatus,
+    lastKnownStatus: registration.lastKnownStatus === "unknown" ? "running" : registration.lastKnownStatus,
     snapshotted: true,
-    settledRunId: null,
   };
+  if (!hasNewerRound(registration, view)) return refreshed;
+  // The earlier settle no longer allows retirement. settledRunId stays, or the next gap would replay that run.
+  return { ...refreshed, lastKnownStatus: "running", lastOutcome: null, lastNoticeClass: null, prWatchEnded: false };
 }

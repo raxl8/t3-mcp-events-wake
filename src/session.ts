@@ -1,5 +1,6 @@
 import type { PollPage, ThreadListItem, ThreadReadView } from "./domain.ts";
 import type { PollRequest, PollSelection } from "./protocol.ts";
+import type { ThreadWaitView } from "./workstream.ts";
 
 export class ReauthRequiredError extends Error {
   readonly status: 401 | 403;
@@ -32,10 +33,22 @@ export type ThreadListResult =
   | { available: false }
   | { available: true; threads: ThreadListItem[] };
 
+export type ThreadWaitInput = {
+  environmentId: string;
+  threadId: string;
+  runId?: string | null;
+  timeoutMs: number;
+};
+
+export type ThreadWaitResult =
+  | { available: true; view: ThreadWaitView }
+  | { available: false; reason: "unsupported" | "error"; transient?: boolean; message?: string };
+
 export type EventsSession = {
   assertReady(): Promise<PollSelection>;
   poll(request: PollRequest): Promise<PollPage>;
   readThread(input: { environmentId: string; threadId: string }): Promise<ThreadReadResult>;
+  waitThread(input: ThreadWaitInput): Promise<ThreadWaitResult>;
   listThreads(input: { environmentId: string; projectIds: readonly string[] }): Promise<ThreadListResult>;
   close(): Promise<void>;
 };

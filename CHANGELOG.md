@@ -2,6 +2,18 @@
 
 Behavior notes per release. Setup and reference docs describe only the current behavior: [README.md](README.md), [deploy/cloudflare.md](deploy/cloudflare.md), and [docs/node-cli.md](docs/node-cli.md).
 
+## Unreleased
+
+Node process: one wake when a thread's whole workstream settles.
+
+- A settled turn is held in SQLite until T3's `t3_thread_wait` proves that its delegated work settled too. Questions and `pr.watch_wake` are not held. See [docs/protocol.md](docs/protocol.md#when-a-settled-turn-wakes). Servers without that tool keep one wake per turn.
+- `WHITELIST_RUN_IDS` also applies to the run that answers a held turn. While a thread is held, its delegated children's questions are polled for too.
+- A gap whose snapshot reads failed is retried on the next cycle. A thread that already started a newer run is no longer auto-unregistered. The last point also applies to the Worker.
+- An existing database gains the `held_workstream` and `held_workstream_quarantine` tables and an `outbox.settle_checked` column on first start. No rows are changed.
+- Delegated-task and subagent threads are no longer enrolled or read by snapshots unless `INCLUDE_SUBAGENT_CHILDREN` is true. User forks still are. A child's question wakes its registered parent. This also applies to the Worker.
+- Snapshot recovery runs after the live events on a truncated page, and no longer replays runs that ended long ago (`BRIDGE_SNAPSHOT_WAKE_MAX_AGE_MS`).
+- New optional settings `BRIDGE_WAKE_FILTER`, `BRIDGE_FILTERED_LOG`, `BRIDGE_MAX_POLL_MS`, and `WORKSTREAM_*`. The wait between polls is now capped at 60 seconds by default.
+
 ## v0.9.2
 
 Pre-OSS hygiene, a public health check, registration clears, and Worker robustness.

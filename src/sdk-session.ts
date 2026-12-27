@@ -36,7 +36,10 @@ import {
   type EventsSession,
   type ThreadListResult,
   type ThreadReadResult,
+  type ThreadWaitInput,
+  type ThreadWaitResult,
 } from "./session.ts";
+import { requestThreadWait, toolPayload, type ToolResult } from "./tool-call.ts";
 
 function asRpcClient(client: Client): RpcClient {
   return client as unknown as RpcClient;
@@ -59,7 +62,7 @@ type RpcClient = {
   callTool(params: {
     name: string;
     arguments?: Record<string, unknown>;
-  }): Promise<{ structuredContent?: unknown; content?: Array<{ type?: string; text?: string }> }>;
+  }): Promise<ToolResult>;
   getProtocolEra?(): string | undefined;
   getDiscoverResult?(): { capabilities?: { extensions?: unknown } } | undefined;
   getServerCapabilities?(): { extensions?: unknown } | undefined;
@@ -154,20 +157,6 @@ export async function loadReadiness(client: RpcClient): Promise<ReadinessReport>
 
 export async function assertEventsReady(client: RpcClient): Promise<PollSelection> {
   return (await loadReadiness(client)).selection;
-}
-
-function toolPayload(result: {
-  structuredContent?: unknown;
-  content?: Array<{ type?: string; text?: string }>;
-}): unknown {
-  if (result.structuredContent !== undefined) return result.structuredContent;
-  const text = result.content?.find((block) => block.type === "text")?.text;
-  if (!text) return undefined;
-  try {
-    return JSON.parse(text) as unknown;
-  } catch {
-    return undefined;
-  }
 }
 
 function httpStatus(error: unknown): number | undefined {
@@ -284,6 +273,17 @@ export class SdkEventsSession implements EventsSession {
       }
       return { available: false };
     }
+  }
+
+  waitThread(input: ThreadWaitInput): Promise<ThreadWaitResult> {
+    return requestThreadWait(
+      {
+        listTools: () => this.tools(),
+        callTool: (params) => this.client.callTool(params),
+        mapError: mapSdkError,
+      },
+      input,
+    );
   }
 
   async listThreads(input: {

@@ -659,6 +659,7 @@ test("syncTick webhook mode subscribes, renews the signing secret, and catches u
       activeRunId: RUN,
       pendingRequestCount: 0,
       pendingRequests: [],
+      pendingQuestionRequestIds: [],
       recentRuns: [{ runId: RUN, status: "running", completedAt: null }],
     },
   };
@@ -693,6 +694,7 @@ test("syncTick webhook mode subscribes, renews the signing secret, and catches u
       activeRunId: null,
       pendingRequestCount: 0,
       pendingRequests: [],
+      pendingQuestionRequestIds: [],
       recentRuns: [{ runId: RUN, status: "completed", completedAt: WHEN }],
     },
   };
@@ -1101,4 +1103,34 @@ test("cf config ignores inline target secret and SqlStore tolerates CF rowsWritt
   );
   assert.equal(unreg.status, 200);
   assert.equal(runtime.store.listRegistrations().length, 0);
+});
+
+test("a snapshot skips a thread that only its metadata shows to be a child", async () => {
+  const view: ThreadReadView = {
+    projectId: PROJECT,
+    title: "child",
+    link: null,
+    status: "idle",
+    latestRunId: RUN,
+    activeRunId: null,
+    pendingRequestCount: 0,
+    pendingRequests: [],
+    pendingQuestionRequestIds: [],
+    recentRuns: [{ runId: RUN, status: "completed", completedAt: WHEN }],
+  };
+  for (const [lineage, includeSubagentChildren, expected] of [
+    [{ parentThreadId: "parent", relationshipToParent: "subagent" }, false, 0],
+    [{ delegatedFrom: { threadId: "parent" } }, false, 0],
+    [{ parentThreadId: "parent", relationshipToParent: "subagent" }, true, 1],
+    [{ parentThreadId: "parent", relationshipToParent: "fork" }, false, 1],
+  ] as const) {
+    const { runtime, session, hits } = harness({ config: { includeSubagentChildren } });
+    session.pollPage = () => ({ events: [], cursor: CURSOR, hasMore: false, truncated: true, nextPollMs: null });
+    session.readResult = { available: true, view: { ...view, ...lineage } };
+    assert.equal((await runtime.fetch(admin("/admin/register", ADMIN, registrationBody))).status, 200);
+    await runtime.syncTick();
+    assert.equal(session.reads.length > 0, true);
+    assert.equal(hits.length, expected, JSON.stringify([lineage, includeSubagentChildren]));
+    assert.equal(runtime.store.listRegistrations()[0]?.snapshotted, true);
+  }
 });

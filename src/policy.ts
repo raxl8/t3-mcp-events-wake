@@ -65,6 +65,7 @@ export function shouldAutoUnregister(input: {
   watch: PollSelection["watch"];
 }): boolean {
   if (!input.enabled) return false;
+  if (input.registration.lastKnownStatus !== "turn_ended") return false;
   if (input.registration.lastOutcome === null || input.registration.settledRunId === null) return false;
   if (input.registration.lastNoticeClass === "coding_round_incomplete") return true;
   if (input.watch === "absent" || input.watch === "not_pollable") return true;

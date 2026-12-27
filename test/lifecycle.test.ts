@@ -112,6 +112,9 @@ function quietSession(list?: () => Promise<ThreadListResult> | ThreadListResult)
     async readThread() {
       return { available: false };
     },
+    async waitThread() {
+      return { available: false, reason: "unsupported" };
+    },
     async listThreads() {
       if (!list) return { available: false };
       return list();
@@ -256,6 +259,9 @@ function settledSession(watch: PollSelection["watch"], noticeLink: string | null
     },
     async readThread() {
       return { available: false };
+    },
+    async waitThread() {
+      return { available: false, reason: "unsupported" };
     },
     async listThreads() {
       return { available: false };

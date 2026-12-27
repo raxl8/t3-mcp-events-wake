@@ -33,11 +33,31 @@ The Node client polls `thread.run_settled` and `thread.needs_input`. When `event
 
 On an empty cursor store the process loads the registry and reads each registered thread with the official `t3_thread_read` tool. A run that is already terminal, or a thread that is already waiting for input, becomes one catch-up wake with `source` set to `snapshot` and `eventId` set to null. The poll then starts with `cursor` null. Null means from now. It does not replay the server's in-memory history. If the server has no `t3_thread_read` tool, the snapshot is skipped and the poll still starts at null.
 
-The cursor is saved after a page is applied. Restart continues from that cursor. `truncated: true`, or a rejected cursor, is a gap. The process re-reads registered threads and enqueues catch-up wakes for state that is not already in the outbox, then continues from the cursor the server returned. `hasMore: true` keeps polling until the client is caught up. An empty page does not POST.
+The cursor is saved after a page is applied. Restart continues from that cursor. `truncated: true`, or a rejected cursor, is a gap. The process delivers the live events on a truncated page first. It then re-reads registered threads and enqueues catch-up wakes for state that is not already in the outbox, and continues from the cursor the server returned. On Node, a gap stays pending until every one of those reads has succeeded, and it is retried on the next cycle. A run that ended more than `BRIDGE_SNAPSHOT_WAKE_MAX_AGE_MS` ago is recorded without a wake. The outbox sends live wakes before snapshot wakes. `hasMore: true` keeps polling until the client is caught up. An empty page does not POST.
 
 ## Notice taxonomy
 
 `thread.run_settled` means the turn ended. It carries `runId` and a run `outcome` of `completed`, `failed`, `interrupted`, or `cancelled`. That outcome is not CI. The registry activity becomes `turn_ended`. The notice is `coding_round_finished` only when a pull request URL was parsed from the event or from the registration link. Otherwise the notice is `coding_round_incomplete`.
+
+### When a settled turn wakes
+
+This section applies to the Node process. The Cloudflare Worker wakes on each settled turn.
+
+A turn can end while tasks it delegated are still running. The Node process therefore holds a settled turn and asks T3 with `t3_thread_wait` and `untilDelegatedWorkSettled`. It sends one wake when T3 names a `resultRun` of that thread and a `t3_thread_read` made afterwards agrees that nothing newer is running. The wake's `runId`, `outcome`, and dedup key come from `resultRun`, which can be a later run than the one that settled first. Its `eventId` is null in that case. A read that has not caught up with the latest run the process knows about, or that disagrees with the wait about whether a run completed, proves nothing and the turn stays held.
+
+`WHITELIST_RUN_IDS` applies to `resultRun` and to questions these checks find. A `resultRun` it does not name is closed without a wake, and the log says `filtered_by_whitelist`. When that list is empty, a registration for one run receives the run that answers its workstream.
+
+Held turns are stored in SQLite. They are checked again on every poll cycle and at startup, and also when the server sends a settle for a child of the thread. T3 leaves those child events out of a poll that names its threads. A held registration is not auto-unregistered. When a newer turn settles during a hold it replaces the held one, and the single wake answers for both. A held row that cannot be read is moved to the `held_workstream_quarantine` table and logged as `workstream malformed`.
+
+`thread.needs_input` and `pr.watch_wake` are never held. While a thread is held, a question from its delegated work wakes the parent and the parent stays held. The process finds such a question in three ways:
+
+- It polls `thread.needs_input` with `includeSubagentChildren` and without `threadIds`, and keeps only questions whose parent is registered and allowed.
+- It reads the thread with `t3_thread_read` when the wait times out, and reports any pending request there.
+- It reports `pendingQuestionRequestIds` from `t3_thread_wait` when the server provides them.
+
+When no thread is held, the poll names the registered threads and the server does not return child questions, unless `INCLUDE_SUBAGENT_CHILDREN` is true and the child is registered.
+
+The latest held turn is sent without proof, and the log says `workstream fallback` with the reason, when the server has no `t3_thread_wait`, the call returns an error, the wait ends without a `resultRun`, or `WORKSTREAM_MAX_PROBE_FAILURES` checks in a row fail. An answer without a boolean `timedOut`, or for another thread, is a failed check.
 
 `thread.needs_input` carries `requestId` and `kind` of `user_input` or `approval`. `user_input` becomes `user_question`. `approval` becomes `approval_reminder`. The client does not approve anything. Activity becomes `needs_input`.
 
@@ -102,7 +122,7 @@ Official `eventId` values are unique. The inbox and the outbox each keep one row
 
 | Key | When it is used |
 | --- | --- |
-| `settled:<threadId>:<runId>` | One `thread.run_settled` turn, even when a snapshot and a later event describe it. The prefix is an inbox key, not an activity. |
+| `settled:<threadId>:<runId>` | One `thread.run_settled` turn, even when a snapshot and a later event describe it. The raw and URL-encoded spellings of a run id give the same key. The prefix is an inbox key, not an activity. |
 | `input:<threadId>:<requestId>` | A `thread.needs_input`. Keyed by request, not by thread id alone, so a new request is delivered. |
 | `snapshot-input:<threadId>:<runId>` | Snapshot catch-up. Does not block a later official event for a new request or a new run. |
 | `watch:<eventId>` | A `pr.watch_wake`. |
@@ -127,7 +147,7 @@ On `/setup`, **Watch all threads** enrolls the connected environment. A brand-ne
 
 A title prefix such as `[bot:alerts]` selects threads. It does not select a URL. Point that daemon's default webhook at the bot, or map the project or environment onto a named target. Two bots that share an environment and the same project ids are two daemons.
 
-Auto-unregister is off unless `autoUnregister` or `AUTO_UNREGISTER` is true. When it is on, a registration is removed only after the tracked run has reached terminal `thread.run_settled` (`lastOutcome` and `settledRunId` are both set) and one of these is true: the notice is `coding_round_incomplete`, `pr.watch_wake` is absent or not polled, or a `pr.watch_wake` with `watchEnded: true` has been stored for that registration. A finished coding round stays registered while `pr.watch_wake` is being polled and the watch has not ended. A new settled run clears the stored watch-ended flag. A watch that ends before the run settles does not drop the registration by itself. `needs_input` clears the settled run so a later round is not removed early. The removal happens after the wake is queued, so the outbox row is still delivered.
+Auto-unregister is off unless `autoUnregister` or `AUTO_UNREGISTER` is true. When it is on, a registration is removed only after the tracked run has reached terminal `thread.run_settled` (`lastOutcome` and `settledRunId` are both set), its activity is `turn_ended`, and one of these is true: the notice is `coding_round_incomplete`, `pr.watch_wake` is absent or not polled, or a `pr.watch_wake` with `watchEnded: true` has been stored for that registration. A finished coding round stays registered while `pr.watch_wake` is being polled and the watch has not ended. A new settled run clears the stored watch-ended flag. A watch that ends before the run settles does not drop the registration by itself. `needs_input` clears the settled run so a later round is not removed early. A snapshot that shows a newer or active run also makes the registration ineligible until that run settles. A settled run that a snapshot finds too late to wake for still counts as settled, so with auto-unregister on, a thread that finished during a long outage can be removed without a wake. Set `BRIDGE_SNAPSHOT_WAKE_MAX_AGE_MS` to `0` to be woken for it. The removal happens after the wake is queued, so the outbox row is still delivered.
 
 Removal records a retired thread: environment id, thread id, the settled run id, and the time. Auto-enroll skips that thread while its latest run id is missing or still equals the retired run id. A newer latest run id clears the mark and enrolls the thread again. Manual `register` also clears the mark.
 

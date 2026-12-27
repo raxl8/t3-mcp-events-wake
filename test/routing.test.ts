@@ -337,6 +337,9 @@ test("a wake stores the target name and posts the named URL without leaking it",
       async readThread() {
         return { available: false };
       },
+      async waitThread() {
+        return { available: false, reason: "unsupported" };
+      },
       async listThreads() {
         return { available: false };
       },
