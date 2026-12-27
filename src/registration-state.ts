@@ -1,6 +1,13 @@
-import type { Registration, Wake } from "./domain.ts";
+import {
+  hasBlockingBackgroundTasks,
+  pickLatestRun,
+  type Registration,
+  type ThreadBackgroundTaskView,
+  type ThreadReadView,
+  type Wake,
+} from "./domain.ts";
 import { activityAfter, type Activity } from "./notice.ts";
-import { isSettledThreadStatus, sameRunId } from "./workstream.ts";
+import { isSettledThreadStatus, isTerminalRunStatus, sameRunId } from "./workstream.ts";
 
 export function emptyRegistration(input: {
   environmentId: string;
@@ -63,7 +70,8 @@ export function nextRegistration(
     lastKnownStatus: activityAfter(registration.lastKnownStatus, wake.body.notice),
     lastOutcome,
     lastNoticeClass: wake.body.notice.class,
-    snapshotted: true,
+    // A live question or pull request wake says nothing about a settle that a snapshot still owes.
+    snapshotted: wake.body.eventType === "thread.run_settled" || view !== undefined || registration.snapshotted,
     settledRunId,
     prWatchEnded,
   };
@@ -76,19 +84,29 @@ type SnapshotFacts = {
   activeRunId?: string | null;
   status?: string | null;
   latestRunId?: string | null;
+  recentRuns?: ThreadReadView["recentRuns"];
+  pendingBackgroundTasks?: ThreadBackgroundTaskView[];
 };
+
+function latestRunIsOpen(view: SnapshotFacts): boolean {
+  const { activeRunId = null, latestRunId = null, recentRuns = [] } = view;
+  const run = pickLatestRun({ activeRunId, latestRunId, recentRuns });
+  return run !== undefined && !isTerminalRunStatus(run.status);
+}
 
 /** The thread moved past its recorded settle. A registration for one run ignores the thread's other runs. */
 function hasNewerRound(registration: Registration, view: SnapshotFacts): boolean {
   if (registration.runId !== null) return false;
   if (view.activeRunId) return true;
+  if (hasBlockingBackgroundTasks(view)) return true;
   if (view.status && !isSettledThreadStatus(view.status)) return true;
+  if (latestRunIsOpen(view)) return true;
   return Boolean(
     view.latestRunId && registration.settledRunId && !sameRunId(view.latestRunId, registration.settledRunId),
   );
 }
 
-/** Refresh a registration from a snapshot that produced no wake. */
+/** Refresh a registration from a snapshot that produced no wake. A caller that needs another snapshot clears `snapshotted`. */
 export function runningRegistration(registration: Registration, view: SnapshotFacts): Registration {
   const refreshed: Registration = {
     ...registration,

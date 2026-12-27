@@ -155,13 +155,14 @@ test("the meaningful filter keeps opened, merged, and flagged pull request wakes
   );
 });
 
-test("a truncated page delivers its live events before it reads any thread", async () => {
+test("a truncated page delivers its live events before it recovers any thread", async () => {
   await withBridge(async (bridge) => {
     bridge.register();
     bridge.register("mcp:launch:other");
     let postedBeforeRead = -1;
-    bridge.t3.onRead = () => {
-      if (postedBeforeRead < 0) postedBeforeRead = bridge.posts.length;
+    // The live settle reads its own thread first. Only recovery reads the other one.
+    bridge.t3.onRead = (threadId) => {
+      if (threadId === "mcp:launch:other" && postedBeforeRead < 0) postedBeforeRead = bridge.posts.length;
     };
     bridge.t3.read = readPayload(["running"]);
     await bridge.cycle([{ type: "thread.run_settled", events: [settledEvent(1)], truncated: true }]);

@@ -1,4 +1,4 @@
-import type { ThreadReadView } from "./domain.ts";
+import { hasPendingInput, isWaitingForDelegatedWork, type ThreadReadView } from "./domain.ts";
 import { isOutcome, type Outcome } from "./notice.ts";
 import { parseRunOrdinalForThread, sameRunId } from "./run-id.ts";
 
@@ -106,16 +106,19 @@ export function evaluateWorkstreamProof(input: {
     ...read.pendingQuestionRequestIds,
     ...read.pendingRequests.map((request) => request.requestId),
   ]);
-  if (requestIds.length > 0 || read.status === "waiting" || read.pendingRequestCount > 0) {
+  if (requestIds.length > 0 || hasPendingInput(read)) {
     return { kind: "pending_input", requestIds, reason: "blocking input pending" };
   }
 
   if (wait.timedOut) return { kind: "hold", reason: "delegated work still active" };
   if (!isSettledThreadStatus(wait.status)) return { kind: "hold", reason: "wait status is not settled" };
 
-  const readActive = read.activeRunId !== null || !isSettledThreadStatus(read.status);
+  // Work that the read shows outranks a missing or foreign answer, which could end the hold early.
+  if (isWaitingForDelegatedWork(read)) return { kind: "hold", reason: "delegated work still active" };
+  if (read.activeRunId !== null || !isSettledThreadStatus(read.status)) {
+    return { kind: "hold", reason: "follow-up read shows active run" };
+  }
   if (wait.resultRunId === null) {
-    if (readActive) return { kind: "hold", reason: "new run started after wait" };
     return { kind: "fallback", reason: "t3_thread_wait returned timedOut=false without resultRun" };
   }
   const resultRunId = wait.resultRunId;
@@ -125,7 +128,6 @@ export function evaluateWorkstreamProof(input: {
     return { kind: "hold", reason: "resultRun is not terminal" };
   }
 
-  if (readActive) return { kind: "hold", reason: "follow-up read shows active run" };
   const latestRunId = read.latestRunId;
   const resultRun = read.recentRuns.find((run) => sameRunId(run.runId, resultRunId));
   const latestRun = latestRunId === null ? undefined : read.recentRuns.find((run) => sameRunId(run.runId, latestRunId));

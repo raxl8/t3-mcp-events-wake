@@ -10,7 +10,14 @@ import worker from "../src/cf/index.ts";
 import type { SqlStore } from "../src/cf/sql-store.ts";
 import { WakeBridgeRuntime, type BridgeSession } from "../src/cf/worker-core.ts";
 import type { Clock } from "../src/clock.ts";
-import { inputDedupKey, settledDedupKey, watchDedupKey, type PollPage, type ThreadReadView } from "../src/domain.ts";
+import {
+  inputDedupKey,
+  parseThreadRead,
+  settledDedupKey,
+  watchDedupKey,
+  type PollPage,
+  type ThreadReadView,
+} from "../src/domain.ts";
 import type { ListedEventType } from "../src/protocol.ts";
 
 import { ReauthRequiredError } from "../src/session.ts";
@@ -1132,5 +1139,219 @@ test("a snapshot skips a thread that only its metadata shows to be a child", asy
     assert.equal(session.reads.length > 0, true);
     assert.equal(hits.length, expected, JSON.stringify([lineage, includeSubagentChildren]));
     assert.equal(runtime.store.listRegistrations()[0]?.snapshotted, true);
+  }
+});
+
+test("a Worker snapshot of a thread that only delegates stays silent, then wakes once", async () => {
+  const live = "mcp:launch:ce5a8a7690a97412b6d75e4a064922e008bd16d06829131c191e578864c95e41";
+  const run5 = `run:thread:${encodeURIComponent(live)}:ordinal:5`;
+  const task = { taskId: "node:delegated-task:1", runId: run5, kind: "subagent", childThreadId: "thread:delegated-task:1" };
+  const read = (extra: Record<string, unknown>) => {
+    const view = parseThreadRead({
+      thread: { threadId: live, status: "idle", latestRunId: run5, activeRunId: null, pendingRequestCount: 0, ...extra },
+      recentRuns: [{ runId: run5, status: "completed", completedAt: WHEN }],
+    });
+    assert.ok(view);
+    return { available: true as const, view };
+  };
+  const session = new FakeSession();
+  session.listed = ["thread.run_settled", "thread.needs_input", "pr.watch_wake"].map((name) => ({
+    name,
+    delivery: ["webhook"],
+  }));
+  const { runtime, hits } = harness({ session, config: { autoUnregister: true } });
+  const body = { ...registrationBody, threadId: live, runId: null };
+  assert.equal((await runtime.fetch(admin("/admin/register", ADMIN, body))).status, 200);
+  const [registered] = runtime.store.listRegistrations();
+  assert.ok(registered);
+  runtime.store.upsertRegistration({
+    ...registered,
+    settledRunId: `run:thread:${encodeURIComponent(live)}:ordinal:4`,
+    lastKnownStatus: "turn_ended",
+    lastOutcome: "completed",
+    lastNoticeClass: "coding_round_finished",
+    prWatchEnded: true,
+  });
+
+  session.truncated = true;
+  session.readResult = read({ status: "waiting", pendingBackgroundTasks: [task] });
+  await runtime.syncTick();
+  await runtime.syncTick();
+  assert.equal(hits.length, 0);
+  const [row] = runtime.store.listRegistrations();
+  assert.equal(row?.lastKnownStatus, "running");
+  assert.equal(row?.prWatchEnded, false);
+
+  // No gap from here on. The settle that the snapshot withheld is still owed.
+  session.truncated = false;
+  session.readResult = read({ pendingBackgroundTasks: [] });
+  await runtime.syncTick();
+  await runtime.syncTick();
+  const wakes = hits.map((hit) => JSON.parse(hit.body) as { eventType: string; runId: string });
+  assert.deepEqual(wakes.map((wake) => [wake.eventType, wake.runId]), [["thread.run_settled", run5]]);
+});
+
+const DELEGATOR = "mcp:launch:delegator";
+const delegatorRun = (ordinal: number) => `run:thread:${encodeURIComponent(DELEGATOR)}:ordinal:${ordinal}`;
+const DELEGATED_TASK = { taskId: "node:delegated-task:1", runId: delegatorRun(1), kind: "subagent" };
+
+function delegatorRead(statuses: string[], extra: Record<string, unknown> = {}): FakeSession["readResult"] {
+  const latest = delegatorRun(statuses.length);
+  const running = statuses.at(-1) === "running";
+  const view = parseThreadRead({
+    thread: {
+      threadId: DELEGATOR,
+      status: running ? "running" : "idle",
+      latestRunId: latest,
+      activeRunId: running ? latest : null,
+      pendingRequestCount: 0,
+      pendingBackgroundTasks: [],
+      ...extra,
+    },
+    recentRuns: statuses.map((status, index) => ({ runId: delegatorRun(index + 1), status, completedAt: WHEN })),
+  });
+  assert.ok(view);
+  return { available: true, view };
+}
+
+/** A Worker with one registered thread. `sync(true)` is a sync that reports a gap. */
+async function delegatorWorker(mode: "webhook" | "poll", config: Partial<CfConfig> = {}, runId: string | null = null) {
+  const session = new FakeSession();
+  const types = ["thread.run_settled", "thread.needs_input", "pr.watch_wake"];
+  session.listed = types.map((name) => ({ name, delivery: [mode] }));
+  const pages = new Map<string, Partial<PollPage>>();
+  session.pollPage = (name) => {
+    const page = pages.get(name);
+    pages.delete(name);
+    return { events: [], cursor: CURSOR, hasMore: false, truncated: false, nextPollMs: null, ...page };
+  };
+  const { runtime, hits } = harness({ session, config });
+  const body = { ...registrationBody, threadId: DELEGATOR, runId };
+  assert.equal((await runtime.fetch(admin("/admin/register", ADMIN, body))).status, 200);
+  return {
+    session,
+    runtime,
+    sync: async (gap = false) => {
+      session.truncated = gap;
+      if (gap) pages.set("thread.run_settled", { truncated: true });
+      await runtime.syncTick();
+    },
+    /** Deliver one live event the way this mode receives it. */
+    send: async (name: string, data: Record<string, unknown>) => {
+      const event = {
+        eventId: `evt-${name}`,
+        timestamp: WHEN,
+        data: { threadId: DELEGATOR, occurredAt: WHEN, projectId: PROJECT, ...data },
+      };
+      if (mode === "poll") {
+        pages.set(name, { events: [event] });
+        await runtime.syncTick();
+        return;
+      }
+      const secret = runtime.store.getSigningSecret();
+      assert.ok(secret);
+      const headers = { "x-mcp-subscription-id": `sub-${name}` };
+      const response = await runtime.fetch(await signedBody(secret, { ...event, name }, headers));
+      assert.equal(response.status, 200);
+    },
+    wakes: () =>
+      hits.map((hit) => {
+        const wake = JSON.parse(hit.body) as { eventType: string; requestId: string | null; runId: string | null };
+        return [wake.eventType, wake.requestId ?? wake.runId];
+      }),
+  };
+}
+
+test("a Worker settle withheld by delegated work survives questions and watch wakes", async () => {
+  for (const mode of ["webhook", "poll"] as const) {
+    const bridge = await delegatorWorker(mode, { autoUnregister: true });
+    const tasks = { pendingBackgroundTasks: [DELEGATED_TASK] };
+    bridge.session.readResult = delegatorRead(["completed"], {
+      ...tasks,
+      pendingRequests: [{ requestId: "q-1", kind: "approval" }],
+    });
+    await bridge.sync(true);
+    const expected = [["thread.needs_input", "q-1"]];
+    assert.deepEqual(bridge.wakes(), expected, mode);
+
+    bridge.session.readResult = delegatorRead(["completed"], tasks);
+    await bridge.sync();
+    await bridge.send("thread.needs_input", { runId: delegatorRun(1), requestId: "q-2", kind: "user_input" });
+    await bridge.send("pr.watch_wake", { summary: "acme/widget#1 merged", outcome: "completed", watchEnded: true });
+    await bridge.sync();
+    expected.push(["thread.needs_input", "q-2"]);
+    assert.deepEqual(bridge.wakes().slice(0, 2), expected, mode);
+    assert.equal(bridge.wakes()[2]?.[0], "pr.watch_wake", mode);
+    assert.equal(bridge.wakes().length, 3, mode);
+    assert.equal(bridge.runtime.store.listRegistrations().length, 1, mode);
+
+    bridge.session.readResult = delegatorRead(["completed"]);
+    await bridge.sync();
+    await bridge.sync();
+    assert.deepEqual(bridge.wakes().slice(3), [["thread.run_settled", delegatorRun(1)]], mode);
+  }
+});
+
+test("a polling Worker retries a withheld settle on ordinary ticks, once per tick", async () => {
+  const bridge = await delegatorWorker("poll");
+  bridge.session.readResult = delegatorRead(["completed"], { pendingBackgroundTasks: [DELEGATED_TASK] });
+  await bridge.sync(true);
+  assert.equal(bridge.session.reads.length, 1, "a truncated tick does not read twice");
+  await bridge.sync();
+  await bridge.sync();
+  assert.equal(bridge.session.reads.length, 3);
+  assert.deepEqual(bridge.wakes(), []);
+
+  bridge.session.readResult = delegatorRead(["completed"]);
+  await bridge.sync();
+  assert.deepEqual(bridge.wakes(), [["thread.run_settled", delegatorRun(1)]]);
+  await bridge.sync();
+  assert.equal(bridge.session.reads.length, 4, "a delivered thread is not read again");
+});
+
+test("a Worker registration for one run keeps its settle while a newer run is active", async () => {
+  for (const mode of ["webhook", "poll"] as const) {
+    const bridge = await delegatorWorker(mode, {}, delegatorRun(1));
+    bridge.session.readResult = delegatorRead(["completed", "running"], { pendingBackgroundTasks: [DELEGATED_TASK] });
+    await bridge.sync(true);
+    await bridge.sync();
+    assert.deepEqual(bridge.wakes(), [], mode);
+    bridge.session.readResult = delegatorRead(["completed", "completed"]);
+    await bridge.sync();
+    assert.deepEqual(bridge.wakes(), [["thread.run_settled", delegatorRun(1)]], mode);
+  }
+});
+
+test("a Worker follows a run parked on delegated work under an idle header", async () => {
+  for (const mode of ["webhook", "poll"] as const) {
+    const bridge = await delegatorWorker(mode);
+    bridge.session.readResult = delegatorRead(["waiting"]);
+    await bridge.sync(true);
+    await bridge.sync();
+    assert.deepEqual(bridge.wakes(), [], mode);
+    bridge.session.readResult = delegatorRead(["completed"]);
+    await bridge.sync();
+    assert.deepEqual(bridge.wakes(), [["thread.run_settled", delegatorRun(1)]], mode);
+  }
+});
+
+test("a Worker does not keep reading a thread that a snapshot will never wake for", async () => {
+  const tasks = { pendingBackgroundTasks: [DELEGATED_TASK] };
+  const child = { ...tasks, status: "waiting", parentThreadId: "parent", relationshipToParent: "subagent" };
+  const excluded = { whitelist: { environmentIds: [], threadIds: [], runIds: [delegatorRun(9)] } };
+  for (const mode of ["webhook", "poll"] as const) {
+    for (const [name, read, config] of [
+      ["metadata-only child", delegatorRead(["completed"], child), {}],
+      ["excluded completed run", delegatorRead(["completed"], tasks), excluded],
+    ] as const) {
+      const bridge = await delegatorWorker(mode, config);
+      bridge.session.readResult = read;
+      await bridge.sync();
+      assert.equal(bridge.session.reads.length, 1, `${mode}, ${name}`);
+      await bridge.sync();
+      await bridge.sync();
+      assert.equal(bridge.session.reads.length, 1, `${mode}, ${name}`);
+      assert.deepEqual(bridge.wakes(), [], `${mode}, ${name}`);
+    }
   }
 });

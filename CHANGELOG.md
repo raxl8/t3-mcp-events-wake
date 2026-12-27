@@ -7,6 +7,9 @@ Behavior notes per release. Setup and reference docs describe only the current b
 Node process: one wake when a thread's whole workstream settles.
 
 - A settled turn is held in SQLite until T3's `t3_thread_wait` proves that its delegated work settled too. Questions and `pr.watch_wake` are not held. See [docs/protocol.md](docs/protocol.md#when-a-settled-turn-wakes). Servers without that tool keep one wake per turn.
+- A thread whose status is `waiting` only because delegated or background work is running no longer sends `thread.needs_input`, and a snapshot of it sends no early `thread.run_settled`. This also applies to snapshots on the Worker.
+- A settle that a snapshot finds while delegated work runs is sent once that work ends. Node holds it like a live settle, and the Worker reads the thread again on each webhook sync or poll tick. Questions, `pr.watch_wake`, and a newer run of the thread no longer cancel it.
+- A held turn is not sent without proof while `t3_thread_read` shows delegated work, even when `t3_thread_wait` is missing or its answers are unusable.
 - `WHITELIST_RUN_IDS` also applies to the run that answers a held turn. While a thread is held, its delegated children's questions are polled for too.
 - A gap whose snapshot reads failed is retried on the next cycle. A thread that already started a newer run is no longer auto-unregistered. The last point also applies to the Worker.
 - An existing database gains the `held_workstream` and `held_workstream_quarantine` tables and an `outbox.settle_checked` column on first start. No rows are changed.

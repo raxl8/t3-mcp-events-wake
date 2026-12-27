@@ -13,9 +13,14 @@ import {
 } from "./config.ts";
 import {
   allows,
+  hasDeferredTerminalSettle,
+  hasDeferredWaitingRun,
   ingestEvent,
   isChildThread,
   isSettledWake,
+  isWaitingForDelegatedWork,
+  pickRun,
+  settledWakeFromSnapshot,
   wakesFromSnapshot,
   type PollEventType,
   type Registration,
@@ -665,6 +670,28 @@ function isNewSettle(input: LoopInput, wake: SettledWake): boolean {
   return !input.store.hasInboxDedupKey(wake.dedupKey);
 }
 
+/** Record a settle that is too old to announce, so that no later snapshot replays it. */
+function recordStaleSettle(input: LoopInput, wake: SettledWake, now: string): void {
+  if (input.store.hasInboxDedupKey(wake.dedupKey)) return;
+  input.store.rememberWake(wake, now);
+  logFiltered(input.config, now, wake.body, "stale snapshot, recorded without a wake");
+}
+
+/** The settle that a snapshot shows while delegated work withholds it. A child thread is never held. */
+function withheldSettle(
+  config: Config,
+  registration: Registration,
+  view: ThreadReadView,
+  now: string,
+): SettledWake | undefined {
+  if (isChildThread(registration)) return undefined;
+  if (!isWaitingForDelegatedWork(view, pickRun(registration, view) ?? null)) return undefined;
+  const settle = settledWakeFromSnapshot(registration, view, now);
+  if (!settle || !allows(config.whitelist, registration, settle.body.runId)) return undefined;
+  markNeedsAlexian(settle, view);
+  return settle;
+}
+
 function acceptSnapshotWakes(
   input: LoopInput,
   registration: Registration,
@@ -672,21 +699,20 @@ function acceptSnapshotWakes(
   view: ThreadReadView,
   watch: PollSelection["watch"],
   now: string,
+  readAgain = false,
 ): void {
   const { config, store } = input;
   let next = registration;
   for (const wake of wakes) {
-    if (isStaleSnapshotSettle(config, wake.body, input.clock.now())) {
-      if (!store.hasInboxDedupKey(wake.dedupKey)) {
-        store.rememberWake(wake, now);
-        logFiltered(config, now, wake.body, "stale snapshot, recorded without a wake");
-      }
+    if (isSettledWake(wake) && isStaleSnapshotSettle(config, wake.body, input.clock.now())) {
+      recordStaleSettle(input, wake, now);
     } else {
       const routed = withRouting(wake, registration);
       store.acceptWake(routed, now, targetFor(config, registration, routed.body.projectId));
     }
     next = nextRegistration(next, wake, view);
   }
+  if (readAgain) next = { ...next, snapshotted: false };
   store.upsertRegistration(next);
   retireIfDone(store, config, next, watch, input.log, now);
 }
@@ -745,32 +771,43 @@ async function compensate(
       const visible = found.filter((wake) => allows(config.whitelist, current, wake.body.runId));
       // A held thread already owes its settle. The recheck delivers it.
       const wakes = held ? visible.filter((wake) => !isSettledWake(wake)) : visible;
-      if (wakes.length === 0) {
-        if (found.length === 0 || held) {
-          const refreshed = runningRegistration(current, item.view);
-          // The held turn already began the round this snapshot shows, so a watch that ended since then counts.
-          const next = held ? { ...refreshed, prWatchEnded: current.prWatchEnded } : refreshed;
-          store.upsertRegistration(next);
-          retireIfDone(store, config, next, watch, log, now);
-        }
-        continue;
-      }
-      const settle = wakes.find(isSettledWake);
+      const withheld = held ? undefined : withheldSettle(config, current, item.view, now);
+      const settle = withheld ?? wakes.find(isSettledWake);
       if (settle && !isChildThread(current) && isNewSettle(input, settle)) {
-        const inputs = wakes.filter((wake) => wake !== settle);
+        const inputs = wakes.filter((wake) => !isSettledWake(wake));
         const deferRetire = inputs.length > 0;
         pending.push({ held: holdSettle(store, current, settle, now, log), view: item.view, deferRetire });
         const row = store.listRegistrations().find((entry) => sameRegistration(entry, current)) ?? current;
         // The question is stored first, while the hold keeps the thread registered.
         if (deferRetire) {
           acceptSnapshotWakes(input, row, inputs, item.view, watch, now);
+        } else if (withheld) {
+          store.upsertRegistration(runningRegistration(row, item.view));
         } else {
           const lastKnownStatus = row.lastKnownStatus === "unknown" ? "running" : row.lastKnownStatus;
           store.upsertRegistration({ ...row, lastKnownStatus, snapshotted: true });
         }
         continue;
       }
-      acceptSnapshotWakes(input, current, wakes, item.view, watch, now);
+      if (withheld) recordStaleSettle(input, withheld, now);
+      // Nothing is held for these, so only another snapshot can find the settle they still owe.
+      const readAgain =
+        !held &&
+        (hasDeferredWaitingRun(current, item.view, config.whitelist) ||
+          (isChildThread(current) && hasDeferredTerminalSettle(current, item.view, config.whitelist)));
+      if (wakes.length === 0) {
+        if (found.length === 0 || held) {
+          const refreshed = runningRegistration(current, item.view);
+          // The held turn already began the round this snapshot shows, so a watch that ended since then counts.
+          const next = held
+            ? { ...refreshed, prWatchEnded: current.prWatchEnded }
+            : { ...refreshed, snapshotted: !readAgain };
+          store.upsertRegistration(next);
+          retireIfDone(store, config, next, watch, log, now);
+        }
+        continue;
+      }
+      acceptSnapshotWakes(input, current, wakes, item.view, watch, now, readAgain);
     }
   });
   if (pending.length > 0) await drain(input, cooled, guard);

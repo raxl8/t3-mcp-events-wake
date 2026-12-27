@@ -7,7 +7,10 @@ import {
 } from "./config.ts";
 import {
   allows,
+  hasPendingInput,
   inputWake,
+  isWaitingForDelegatedWork,
+  pickRun,
   settledDedupKey,
   type Registration,
   type SettledWake,
@@ -248,7 +251,7 @@ function deliver(ctx: SettleContext, held: HeldWorkstream, delivery: Delivery): 
   });
 }
 
-type CheckOptions = { facts?: ThreadFacts; deferRetire?: boolean };
+type CheckOptions = { facts?: ThreadReadView; deferRetire?: boolean };
 
 function deliverFallback(ctx: SettleContext, held: HeldWorkstream, reason: string, options: CheckOptions): boolean {
   return deliver(ctx, held, {
@@ -305,31 +308,69 @@ function queueInputs(
   });
 }
 
-function hasPendingInput(view: ThreadReadView): boolean {
-  return view.pendingRequests.length > 0 || view.pendingRequestCount > 0 || view.status === "waiting";
-}
-
 /** Read the thread while its delegated work runs, because a wait that timed out does not have to name a question. */
 async function checkActiveThread(ctx: SettleContext, held: HeldWorkstream): Promise<void> {
-  const { environmentId, threadId } = held;
-  let view: ThreadReadView | undefined;
+  const read = await readHeldThread(ctx, held);
+  if (ctx.signal?.aborted) return;
+  keepActive(ctx, held, read?.available ? read.view : undefined);
+}
+
+/** Undefined when the read failed and a later one may succeed. */
+async function readHeldThread(ctx: SettleContext, held: HeldWorkstream): Promise<ThreadReadResult | undefined> {
   try {
-    const read = await ctx.session.readThread({ environmentId, threadId });
-    if (read.available) view = read.view;
+    return await ctx.session.readThread({ environmentId: held.environmentId, threadId: held.threadId });
   } catch (error) {
     if (ctx.signal?.aborted || !(error instanceof TransientError)) throw error;
+    return undefined;
   }
-  if (ctx.signal?.aborted) return;
+}
+
+/** The run a held registration follows. Undefined without a registration, null when the view does not list the run. */
+function heldRun(ctx: SettleContext, held: HeldWorkstream, view: ThreadReadView) {
+  const registration = currentRegistration(ctx.store, held);
+  return registration ? (pickRun(registration, view) ?? null) : undefined;
+}
+
+/** Keep holding a thread whose work still runs, and send any question that the view shows. */
+function keepActive(ctx: SettleContext, held: HeldWorkstream, view: ThreadReadView | undefined): void {
+  const { threadId } = held;
   const latestRunId = view?.latestRunId ?? null;
   const owned = latestRunId !== null && parseRunOrdinalForThread(threadId, latestRunId) !== null;
   const patch = { lastSeenRunId: owned ? latestRunId : null };
-  if (view && hasPendingInput(view)) {
-    const requestIds = view.pendingRequests.map((request) => request.requestId);
+  if (view && hasPendingInput(view, heldRun(ctx, held, view))) {
+    const requestIds = [
+      ...new Set([...view.pendingQuestionRequestIds, ...view.pendingRequests.map((request) => request.requestId)]),
+    ];
     queueInputs(ctx, held, requestIds, view.activeRunId ?? latestRunId ?? held.triggerRunId, view);
     keepHeld(ctx, held, "blocking input pending", patch);
     return;
   }
   keepHeld(ctx, held, "delegated work still active", patch);
+}
+
+/**
+ * Decide a check that `t3_thread_wait` could not answer. A thread that still
+ * shows delegated work stays held for as long as it does. Otherwise a `final`
+ * failure ends the hold at once, and any other one counts toward the limit.
+ */
+async function concludeWithoutWait(
+  ctx: SettleContext,
+  held: HeldWorkstream,
+  reason: string,
+  options: CheckOptions,
+  final: boolean,
+): Promise<boolean> {
+  const read: ThreadReadResult | undefined = options.facts
+    ? { available: true, view: options.facts }
+    : await readHeldThread(ctx, held);
+  if (ctx.signal?.aborted) return false;
+  if (read?.available && isWaitingForDelegatedWork(read.view, heldRun(ctx, held, read.view))) {
+    keepActive(ctx, held, read.view);
+    return false;
+  }
+  // A read that failed cannot rule out delegated work, so it does not end the hold on its own.
+  if (final && read) return deliverFallback(ctx, held, reason, options);
+  return noteProbeFailure(ctx, held, reason, options);
 }
 
 /**
@@ -354,14 +395,13 @@ export async function evaluateHeldSettle(
   // Shutdown aborts the request. That is not evidence about the thread.
   if (ctx.signal?.aborted) return false;
   if (!waited.available) {
-    const reason = waited.message ?? waited.reason;
-    if (waited.reason === "error" && waited.transient === true) return noteProbeFailure(ctx, held, reason, options);
-    return deliverFallback(ctx, held, reason, options);
+    const transient = waited.reason === "error" && waited.transient === true;
+    return concludeWithoutWait(ctx, held, waited.message ?? waited.reason, options, !transient);
   }
 
   const wait = waited.view;
   if (wait.threadId !== null && wait.threadId !== threadId) {
-    return noteProbeFailure(ctx, held, "t3_thread_wait answered for a different thread", options);
+    return concludeWithoutWait(ctx, held, "t3_thread_wait answered for a different thread", options, false);
   }
   if (wait.pendingQuestionRequestIds.length > 0) {
     queueInputs(ctx, held, wait.pendingQuestionRequestIds, wait.runId ?? held.triggerRunId);

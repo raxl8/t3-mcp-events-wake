@@ -564,6 +564,47 @@ function ingestWatch(
   };
 }
 
+/** Background work still open on a thread, as T3 reported it. */
+export type ThreadBackgroundTaskView = {
+  taskId: string | null;
+  runId: string | null;
+  kind: string | null;
+  awaited: boolean;
+  childThreadId: string | null;
+};
+
+function parsePendingBackgroundTasks(
+  record: Record<string, unknown>,
+  thread: Record<string, unknown>,
+): ThreadBackgroundTaskView[] {
+  const raw = Array.isArray(thread.pendingBackgroundTasks)
+    ? thread.pendingBackgroundTasks
+    : Array.isArray(record.pendingBackgroundTasks)
+      ? record.pendingBackgroundTasks
+      : [];
+  const tasks: ThreadBackgroundTaskView[] = [];
+  for (const entry of raw) {
+    const item = asRecord(entry);
+    if (!item) continue;
+    tasks.push({
+      taskId: asString(item.taskId),
+      runId: asString(item.runId),
+      kind: asString(item.kind),
+      awaited: item.awaited === true,
+      childThreadId: asString(item.childThreadId),
+    });
+  }
+  return tasks;
+}
+
+function parseWaitingForInput(
+  record: Record<string, unknown>,
+  thread: Record<string, unknown>,
+): boolean | undefined {
+  if (typeof thread.waitingForInput === "boolean") return thread.waitingForInput;
+  return typeof record.waitingForInput === "boolean" ? record.waitingForInput : undefined;
+}
+
 export type ThreadListItem = {
   environmentId: string;
   threadId: string;
@@ -571,6 +612,8 @@ export type ThreadListItem = {
   title: string | null;
   link: string | null;
   latestRunId: string | null;
+  waitingForInput?: boolean;
+  pendingBackgroundTasks?: ThreadBackgroundTaskView[];
 } & ThreadLineage;
 
 export function parseThreadList(raw: unknown, fallbackEnvironmentId: string): ThreadListItem[] {
@@ -589,6 +632,8 @@ export function parseThreadList(raw: unknown, fallbackEnvironmentId: string): Th
     const thread = asRecord(row.thread) ?? row;
     const threadId = asString(thread.threadId) ?? asString(thread.id);
     if (!threadId) continue;
+    const waitingForInput = parseWaitingForInput(row, thread);
+    const pendingBackgroundTasks = parsePendingBackgroundTasks(row, thread);
     items.push({
       environmentId: asString(thread.environmentId) ?? fallbackEnvironmentId,
       threadId,
@@ -596,6 +641,8 @@ export function parseThreadList(raw: unknown, fallbackEnvironmentId: string): Th
       title: asString(thread.title),
       link: asString(thread.link),
       latestRunId: asString(thread.latestRunId),
+      ...(waitingForInput === undefined ? {} : { waitingForInput }),
+      ...(pendingBackgroundTasks.length > 0 ? { pendingBackgroundTasks } : {}),
       ...readLineage(thread, row),
     });
   }
@@ -624,6 +671,10 @@ export type ThreadReadView = {
   pendingRequests: PendingRequestView[];
   pendingQuestionRequestIds: string[];
   recentRuns: ThreadRunView[];
+  pendingBackgroundTasks?: ThreadBackgroundTaskView[];
+  waitingForInput?: boolean;
+  /** The payload had a field that says whether input is pending, so status alone does not decide it. */
+  hasExplicitPendingRequestInfo?: boolean;
 } & ThreadLineage;
 
 function parseQuestionIds(...values: readonly unknown[]): string[] {
@@ -635,10 +686,10 @@ function parsePendingRequests(
   record: Record<string, unknown>,
   thread: Record<string, unknown>,
 ): PendingRequestView[] {
-  const raw = Array.isArray(record.pendingRequests)
-    ? record.pendingRequests
-    : Array.isArray(thread.pendingRequests)
-      ? thread.pendingRequests
+  const raw = Array.isArray(thread.pendingRequests)
+    ? thread.pendingRequests
+    : Array.isArray(record.pendingRequests)
+      ? record.pendingRequests
       : [];
   const requests: PendingRequestView[] = [];
   for (const entry of raw) {
@@ -670,7 +721,19 @@ export function parseThreadRead(raw: unknown): ThreadReadView | undefined {
       completedAt: asString(run.completedAt),
     });
   }
-  const pending = thread.pendingRequestCount;
+  const pending =
+    thread.pendingRequestCount !== undefined ? thread.pendingRequestCount : record.pendingRequestCount;
+  const hasPendingCount = typeof pending === "number" && Number.isFinite(pending);
+  const waitingForInput = parseWaitingForInput(record, thread);
+  const hasExplicitPendingRequestInfo =
+    hasPendingCount ||
+    waitingForInput !== undefined ||
+    [record, thread].some(
+      (source) =>
+        Array.isArray(source.pendingRequests) ||
+        Array.isArray(source.pendingQuestionRequestIds) ||
+        Array.isArray(source.pendingBackgroundTasks),
+    );
   const pendingRequests = parsePendingRequests(record, thread);
   const pendingQuestionRequestIds = parseQuestionIds(
     thread.pendingQuestionRequestIds,
@@ -687,24 +750,138 @@ export function parseThreadRead(raw: unknown): ThreadReadView | undefined {
     status: asString(thread.status),
     latestRunId: asString(thread.latestRunId),
     activeRunId: asString(thread.activeRunId),
-    pendingRequestCount: typeof pending === "number" && pending > 0 ? pending : 0,
+    pendingRequestCount: hasPendingCount && pending > 0 ? pending : 0,
     pendingRequests,
     pendingQuestionRequestIds,
     recentRuns,
+    pendingBackgroundTasks: parsePendingBackgroundTasks(record, thread),
+    waitingForInput,
+    hasExplicitPendingRequestInfo,
     ...readLineage(thread, record),
   };
 }
 
-export function pickRun(
-  registration: Registration,
-  view: ThreadReadView,
+/**
+ * Per T3's `OrchestratorMcpThreadBackgroundTask` contract, a command or monitor
+ * holds the thread only when it is awaited. Every other kind always holds it.
+ */
+export function hasBlockingBackgroundTasks(view: Pick<ThreadReadView, "pendingBackgroundTasks">): boolean {
+  return (view.pendingBackgroundTasks ?? []).some(
+    (task) => task.awaited || (task.kind !== "command" && task.kind !== "monitor"),
+  );
+}
+
+/** The run a thread is on: the active one, else the latest, else the first one listed. */
+export function pickLatestRun(
+  view: Pick<ThreadReadView, "activeRunId" | "latestRunId" | "recentRuns">,
 ): ThreadRunView | undefined {
-  if (registration.runId) {
-    return view.recentRuns.find((run) => run.runId === registration.runId);
-  }
   const preferred = view.activeRunId ?? view.latestRunId;
   if (!preferred) return view.recentRuns[0];
-  return view.recentRuns.find((run) => run.runId === preferred) ?? view.recentRuns[0];
+  return view.recentRuns.find((run) => sameRunId(run.runId, preferred)) ?? view.recentRuns[0];
+}
+
+export function pickRun(registration: Registration, view: ThreadReadView): ThreadRunView | undefined {
+  const pinned = registration.runId;
+  if (pinned) return view.recentRuns.find((run) => sameRunId(run.runId, pinned));
+  return pickLatestRun(view);
+}
+
+/** Null means that the registered run is not in the view. Omitting the run means the latest one. */
+type RunStatus = Pick<ThreadRunView, "status"> | null;
+
+/**
+ * Whether the thread waits on a person. T3 also reports `waiting` for a thread
+ * that waits only on delegated work, so that status counts only when the
+ * payload has no field that says more.
+ */
+export function hasPendingInput(view: ThreadReadView, run: RunStatus = pickLatestRun(view) ?? null): boolean {
+  if (
+    view.pendingQuestionRequestIds.length > 0 ||
+    view.pendingRequests.length > 0 ||
+    view.pendingRequestCount > 0 ||
+    view.waitingForInput === true
+  ) {
+    return true;
+  }
+  const hasExplicitInfo =
+    view.hasExplicitPendingRequestInfo === true ||
+    view.waitingForInput === false ||
+    (view.pendingBackgroundTasks !== undefined && view.pendingBackgroundTasks.length > 0);
+  if (hasExplicitInfo) return false;
+  return view.status === "waiting" || run?.status === "waiting";
+}
+
+/** Can be true together with `hasPendingInput`, when a question is open while delegated work runs. */
+export function isWaitingForDelegatedWork(
+  view: ThreadReadView,
+  run: RunStatus = pickLatestRun(view) ?? null,
+): boolean {
+  return (
+    (!hasPendingInput(view, run) && (view.status === "waiting" || run?.status === "waiting")) ||
+    hasBlockingBackgroundTasks(view)
+  );
+}
+
+/** The settle that a snapshot shows and the registration has not recorded, even while delegated work withholds it. */
+export function settledWakeFromSnapshot(
+  registration: Registration,
+  view: ThreadReadView,
+  occurredAt: string,
+): SettledWake | undefined {
+  const run = pickRun(registration, view);
+  if (!run || !isOutcome(run.status)) return undefined;
+  if (registration.settledRunId !== null && sameRunId(run.runId, registration.settledRunId)) return undefined;
+  return {
+    dedupKey: settledDedupKey(registration.threadId, run.runId),
+    body: {
+      schemaVersion: 1,
+      source: "snapshot",
+      eventType: "thread.run_settled",
+      eventId: null,
+      occurredAt: run.completedAt ?? occurredAt,
+      environmentId: registration.environmentId,
+      projectId: view.projectId ?? registration.projectId,
+      threadId: registration.threadId,
+      runId: run.runId,
+      requestId: null,
+      outcome: run.status,
+      kind: null,
+      untrusted: true,
+      notice: classifyTurn({
+        explicitUrls: view.link ? [view.link] : [],
+        registrationLink: registration.link,
+      }),
+    },
+  };
+}
+
+/**
+ * The registered run ended but delegated work withholds its wake. T3 reported
+ * that run already, so only a hold or another snapshot can deliver it.
+ */
+export function hasDeferredTerminalSettle(
+  registration: Registration,
+  view: ThreadReadView,
+  whitelist: Whitelist,
+): boolean {
+  if (!isWaitingForDelegatedWork(view, pickRun(registration, view) ?? null)) return false;
+  const settled = settledWakeFromSnapshot(registration, view, "");
+  return settled !== undefined && allows(whitelist, registration, settled.body.runId);
+}
+
+/**
+ * The registered run has not ended and is parked on delegated work, so another
+ * snapshot has to follow it. A run that is still executing announces its own end.
+ */
+export function hasDeferredWaitingRun(
+  registration: Registration,
+  view: ThreadReadView,
+  whitelist: Whitelist,
+): boolean {
+  const run = pickRun(registration, view);
+  if (!run || TERMINAL_RUN_STATUSES.has(run.status)) return false;
+  const parked = view.status === "waiting" || run.status === "waiting";
+  return parked && isWaitingForDelegatedWork(view, run) && allows(whitelist, registration, run.runId);
 }
 
 export function wakesFromSnapshot(
@@ -712,44 +889,14 @@ export function wakesFromSnapshot(
   view: ThreadReadView,
   occurredAt: string,
 ): Wake[] {
-  const run = pickRun(registration, view);
-  const runId = run?.runId ?? registration.runId ?? view.latestRunId ?? view.activeRunId;
+  const run = pickRun(registration, view) ?? null;
   const wakes: Wake[] = [];
-  const recorded = runId !== null && registration.settledRunId !== null && sameRunId(runId, registration.settledRunId);
-  if (run && TERMINAL_RUN_STATUSES.has(run.status) && runId && !recorded) {
-    const outcome = isOutcome(run.status) ? run.status : null;
-    if (outcome) {
-      const explicit = view.link ? [view.link] : [];
-      wakes.push({
-        dedupKey: settledDedupKey(registration.threadId, runId),
-        body: {
-          schemaVersion: 1,
-          source: "snapshot",
-          eventType: "thread.run_settled",
-          eventId: null,
-          occurredAt: run.completedAt ?? occurredAt,
-          environmentId: registration.environmentId,
-          projectId: view.projectId ?? registration.projectId,
-          threadId: registration.threadId,
-          runId,
-          requestId: null,
-          outcome,
-          kind: null,
-          untrusted: true,
-          notice: classifyTurn({
-            explicitUrls: explicit,
-            registrationLink: registration.link,
-          }),
-        },
-      });
-    }
-  }
-  const waiting =
-    run?.status === "waiting" ||
-    view.status === "waiting" ||
-    view.pendingRequestCount > 0 ||
-    view.pendingRequests.length > 0;
-  if (waiting) {
+  const settled = isWaitingForDelegatedWork(view, run)
+    ? undefined
+    : settledWakeFromSnapshot(registration, view, occurredAt);
+  if (settled) wakes.push(settled);
+  if (hasPendingInput(view, run)) {
+    const runId = run?.runId ?? registration.runId ?? view.latestRunId ?? view.activeRunId;
     const projectId = view.projectId ?? registration.projectId;
     const requests: Array<{ requestId: string | null; kind: InputKind }> =
       view.pendingRequests.length > 0 ? view.pendingRequests : [{ requestId: null, kind: "user_input" }];

@@ -3,6 +3,8 @@ import { UnauthorizedError } from "@modelcontextprotocol/client";
 import { iso, type Clock } from "../clock.ts";
 import {
   allows,
+  hasDeferredTerminalSettle,
+  hasDeferredWaitingRun,
   ingestEvent,
   isChildThread,
   isPollEventType,
@@ -394,6 +396,7 @@ export class SyncEngine {
     }
     if (this.store.listRegistrations().length === 0) return;
     const args = subscriptionArguments(this.live(), this.store.listRegistrations());
+    let compensatedAll = false;
     for (const name of selection.pollTypes) {
       let cursor = this.store.getCursor(name);
       let page: PollPage;
@@ -418,10 +421,14 @@ export class SyncEngine {
       if (page.truncated) {
         this.logLine(`truncated type=${name}`);
         await this.compensate(session, selection.watch);
+        compensatedAll = true;
       }
       const accepted = this.acceptPage(name, page, selection.watch);
       this.logLine(`poll type=${name} events=${page.events.length} accepted=${accepted} truncated=${page.truncated}`);
       await this.delivery.drain();
+    }
+    if (!compensatedAll && this.store.listRegistrations().some((registration) => !registration.snapshotted)) {
+      await this.compensate(session, selection.watch, true);
     }
   }
 
@@ -488,10 +495,17 @@ export class SyncEngine {
         updates.push(runningRegistration(registration, read.view));
         continue;
       }
+      const { whitelist } = this.live();
       const found = wakesFromSnapshot(registration, read.view, now);
-      const visible = found.filter((wake) => allows(this.live().whitelist, registration, wake.body.runId));
+      const visible = found.filter((wake) => allows(whitelist, registration, wake.body.runId));
+      // The Worker holds nothing, so a settle that delegated work withholds has to be found by a later snapshot.
+      const readAgain =
+        hasDeferredTerminalSettle(registration, read.view, whitelist) ||
+        hasDeferredWaitingRun(registration, read.view, whitelist);
       if (visible.length === 0) {
-        if (found.length === 0) updates.push(runningRegistration(registration, read.view));
+        if (found.length === 0) {
+          updates.push({ ...runningRegistration(registration, read.view), snapshotted: !readAgain });
+        }
         continue;
       }
       let next = registration;
@@ -499,7 +513,7 @@ export class SyncEngine {
         queued.push(this.routedWake(wake, registration));
         next = nextRegistration(next, wake, read.view);
       }
-      updates.push(next);
+      updates.push({ ...next, snapshotted: !readAgain });
     }
     this.store.transaction(() => {
       for (const item of queued) this.store.acceptWake(item.wake, now, item.target);

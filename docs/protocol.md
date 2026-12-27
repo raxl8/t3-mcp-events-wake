@@ -31,7 +31,7 @@ The Node process never registers a T3 Events webhook pointed at the wake URL.
 
 The Node client polls `thread.run_settled` and `thread.needs_input`. When `events/list` includes `pr.watch_wake` and its delivery is empty or includes `poll`, the client polls that name too. If `pr.watch_wake` is absent, startup still succeeds. An unknown name in `events/list` is logged once and is not polled.
 
-On an empty cursor store the process loads the registry and reads each registered thread with the official `t3_thread_read` tool. A run that is already terminal, or a thread that is already waiting for input, becomes one catch-up wake with `source` set to `snapshot` and `eventId` set to null. The poll then starts with `cursor` null. Null means from now. It does not replay the server's in-memory history. If the server has no `t3_thread_read` tool, the snapshot is skipped and the poll still starts at null.
+On an empty cursor store the process loads the registry and reads each registered thread with the official `t3_thread_read` tool. A run that is already terminal, or a thread that is already waiting for input, becomes one catch-up wake with `source` set to `snapshot` and `eventId` set to null. A run that ended while delegated or background work is still open gets no `thread.run_settled` yet. The Node process holds that settle in SQLite like a live one, so its age no longer matters once it is held. The Worker holds nothing. It reads the thread again on each webhook sync or poll tick until that work ends. A question or a `pr.watch_wake` in the meantime does not cancel the settle on either. The poll then starts with `cursor` null. Null means from now. It does not replay the server's in-memory history. If the server has no `t3_thread_read` tool, the snapshot is skipped and the poll still starts at null.
 
 The cursor is saved after a page is applied. Restart continues from that cursor. `truncated: true`, or a rejected cursor, is a gap. The process delivers the live events on a truncated page first. It then re-reads registered threads and enqueues catch-up wakes for state that is not already in the outbox, and continues from the cursor the server returned. On Node, a gap stays pending until every one of those reads has succeeded, and it is retried on the next cycle. A run that ended more than `BRIDGE_SNAPSHOT_WAKE_MAX_AGE_MS` ago is recorded without a wake. The outbox sends live wakes before snapshot wakes. `hasMore: true` keeps polling until the client is caught up. An empty page does not POST.
 
@@ -41,13 +41,15 @@ The cursor is saved after a page is applied. Restart continues from that cursor.
 
 ### When a settled turn wakes
 
-This section applies to the Node process. The Cloudflare Worker wakes on each settled turn.
+This section applies to the Node process. The Cloudflare Worker wakes on each settled turn it receives live, and withholds only a settle that it finds in a snapshot.
 
 A turn can end while tasks it delegated are still running. The Node process therefore holds a settled turn and asks T3 with `t3_thread_wait` and `untilDelegatedWorkSettled`. It sends one wake when T3 names a `resultRun` of that thread and a `t3_thread_read` made afterwards agrees that nothing newer is running. The wake's `runId`, `outcome`, and dedup key come from `resultRun`, which can be a later run than the one that settled first. Its `eventId` is null in that case. A read that has not caught up with the latest run the process knows about, or that disagrees with the wait about whether a run completed, proves nothing and the turn stays held.
 
 `WHITELIST_RUN_IDS` applies to `resultRun` and to questions these checks find. A `resultRun` it does not name is closed without a wake, and the log says `filtered_by_whitelist`. When that list is empty, a registration for one run receives the run that answers its workstream.
 
 Held turns are stored in SQLite. They are checked again on every poll cycle and at startup, and also when the server sends a settle for a child of the thread. T3 leaves those child events out of a poll that names its threads. A held registration is not auto-unregistered. When a newer turn settles during a hold it replaces the held one, and the single wake answers for both. A held row that cannot be read is moved to the `held_workstream_quarantine` table and logged as `workstream malformed`.
+
+T3 also gives a thread the status `waiting` when it waits only on delegated work. That is not a question. The process reads pending input from `pendingRequestCount`, `pendingRequests`, `pendingQuestionRequestIds`, and `waitingForInput`, and falls back to the status of the thread or of its run only when the server sends none of these and no `pendingBackgroundTasks`. A negative count is zero. Open `pendingBackgroundTasks` keep the turn held, except a `command` or `monitor` without `awaited`.
 
 `thread.needs_input` and `pr.watch_wake` are never held. While a thread is held, a question from its delegated work wakes the parent and the parent stays held. The process finds such a question in three ways:
 
@@ -57,7 +59,9 @@ Held turns are stored in SQLite. They are checked again on every poll cycle and 
 
 When no thread is held, the poll names the registered threads and the server does not return child questions, unless `INCLUDE_SUBAGENT_CHILDREN` is true and the child is registered.
 
-The latest held turn is sent without proof, and the log says `workstream fallback` with the reason, when the server has no `t3_thread_wait`, the call returns an error, the wait ends without a `resultRun`, or `WORKSTREAM_MAX_PROBE_FAILURES` checks in a row fail. An answer without a boolean `timedOut`, or for another thread, is a failed check.
+The latest held turn is sent without proof, and the log says `workstream fallback` with the reason, when the server has no `t3_thread_wait`, the call returns an error, the wait ends without a `resultRun`, or `WORKSTREAM_MAX_PROBE_FAILURES` checks in a row fail. An answer without a boolean `timedOut`, for another thread, or with a `resultRun` of another thread is a failed check.
+
+Delegated work that `t3_thread_read` still shows comes before all of these. When `t3_thread_wait` gives no usable answer, the process reads the thread, and while that work is open the turn stays held and no failure is counted. If that read fails too, the check counts as failed.
 
 `thread.needs_input` carries `requestId` and `kind` of `user_input` or `approval`. `user_input` becomes `user_question`. `approval` becomes `approval_reminder`. The client does not approve anything. Activity becomes `needs_input`.
 

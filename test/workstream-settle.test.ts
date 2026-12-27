@@ -92,7 +92,7 @@ test("proof needs a settled wait, an owned result run, and a read that agrees", 
     ["status disagrees", "hold", answered(3), readPayload(["completed", "completed", "failed"])],
     ["foreign latest run", "rejected", answered(3), readPayload(three, { latestRunId: run(9, CHILD) })],
     ["no latest id, newer listed", "hold", answered(2), readPayload(three, { latestRunId: null })],
-    ["read waiting", "pending_input", answered(3), readPayload(three, { status: "waiting" })],
+    ["read waiting on delegated work", "hold", answered(3), readPayload(three, { status: "waiting" })],
     ["approval pending", "pending_input", answered(3), readPayload(three, { pendingRequestCount: 1 })],
     [
       "question ends the wait without a result",
