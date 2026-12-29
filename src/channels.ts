@@ -1,5 +1,5 @@
 import type { Clock } from "./clock.ts";
-import type { DaemonPingBody, ReauthAlertBody, Wake } from "./domain.ts";
+import type { DaemonPingBody, NeedsInputBody, ReauthAlertBody, Wake } from "./domain.ts";
 import type { Logger } from "./redact.ts";
 import { openRequestSignal } from "./request-signal.ts";
 import { discardResponseBody, isWebhookRedirect, postWake, type FetchLike } from "./webhook.ts";
@@ -114,6 +114,12 @@ function routedTitle(body: Wake["body"]): string {
   return title.length > 0 ? title : "Thread";
 }
 
+const INPUT_HEADINGS: Record<NeedsInputBody["notice"]["class"], { heading: string; tag: string }> = {
+  user_question: { heading: "Input needed", tag: "speech_balloon" },
+  approval_reminder: { heading: "Approval needed", tag: "speech_balloon" },
+  secret_request: { heading: "Secret needed", tag: "key" },
+};
+
 export function formatHumanWake(body: Wake["body"] | DaemonPingBody | ReauthAlertBody): HumanWake {
   switch (body.eventType) {
     case "daemon.ping":
@@ -145,11 +151,18 @@ export function formatHumanWake(body: Wake["body"] | DaemonPingBody | ReauthAler
     case "thread.needs_input": {
       const title = routedTitle(body);
       const link = httpsLink(body.link);
-      const heading = body.notice.class === "approval_reminder" ? "Approval needed" : "Input needed";
+      const { heading, tag } = INPUT_HEADINGS[body.notice.class];
+      const request = cleanTitle(body.requestTitle ?? "");
       return {
-        title: cleanTitle(`${heading}: ${title}`),
-        text: joinLines([heading, title, `Notice: ${body.notice.class}`, link]),
-        tag: "speech_balloon",
+        title: cleanTitle(request ? `${heading}: ${request} (${title})` : `${heading}: ${title}`),
+        text: joinLines([
+          heading,
+          title,
+          request ? `Request: ${request}` : undefined,
+          `Notice: ${body.notice.class}`,
+          link,
+        ]),
+        tag,
         ...(link ? { link } : {}),
       };
     }

@@ -59,6 +59,8 @@ export type Config = {
   workstreamWaitTimeoutMs?: number;
   workstreamRecheckIntervalMs?: number;
   workstreamMaxProbeFailures?: number;
+  /** Minimum gap between reads of one thread that is running or waits for input. */
+  activeThreadCheckIntervalMs?: number;
 };
 
 export type BridgeWakeFilter = "all" | "meaningful";
@@ -72,6 +74,7 @@ export const DEFAULT_SNAPSHOT_WAKE_MAX_AGE_MS = 30 * 60_000;
 export const DEFAULT_WORKSTREAM_WAIT_TIMEOUT_MS = 100;
 export const DEFAULT_WORKSTREAM_RECHECK_INTERVAL_MS = 0;
 export const DEFAULT_WORKSTREAM_MAX_PROBE_FAILURES = 3;
+export const DEFAULT_ACTIVE_THREAD_CHECK_INTERVAL_MS = 15_000;
 
 export type ConfigEnv = Record<string, string | undefined>;
 

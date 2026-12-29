@@ -285,20 +285,24 @@ function queueInputs(
     if (!liveHold(ctx, held)) return;
     let registration = currentRegistration(store, held);
     if (!registration) return;
-    if (!allows(config.whitelist, registration, runId)) {
-      if (held.lastReason?.endsWith("pending")) return;
-      ctx.log.log(`workstream input filtered_by_whitelist thread=${held.threadId} run=${runId}`);
-      return;
-    }
     for (const requestId of requestIds.length > 0 ? requestIds : [null]) {
+      const pending = view?.pendingRequests.find((request) => request.requestId === requestId);
+      const requestRunId = pending?.runId ?? runId;
+      if (!allows(config.whitelist, registration, requestRunId)) {
+        if (!held.lastReason?.endsWith("pending")) {
+          ctx.log.log(`workstream input filtered_by_whitelist thread=${held.threadId} run=${requestRunId}`);
+        }
+        continue;
+      }
       const wake = inputWake(registration, {
         source: "snapshot",
         eventId: null,
         occurredAt: now,
         projectId: view?.projectId ?? registration.projectId,
-        runId,
+        runId: requestRunId,
         requestId,
-        kind: view?.pendingRequests.find((request) => request.requestId === requestId)?.kind ?? "user_input",
+        kind: pending?.kind ?? "user_input",
+        requestTitle: pending?.title,
       });
       const routed = withRouting(wake, registration);
       if (!store.acceptWake(routed, now, targetFor(config, registration, routed.body.projectId))) continue;

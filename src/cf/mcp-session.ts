@@ -19,6 +19,7 @@ import {
   parsePollPage,
   pollParams,
   threadListArguments,
+  threadReadArguments,
   type ListedEventType,
   type PollRequest,
 } from "../protocol.ts";
@@ -117,7 +118,7 @@ function optionalString(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
-class SdkBridgeSession implements BridgeSession {
+export class SdkBridgeSession implements BridgeSession {
   private toolsCache: { tools?: Array<{ name?: string; inputSchema?: unknown }> } | undefined;
   private readonly client: RpcClient;
 
@@ -176,10 +177,11 @@ class SdkBridgeSession implements BridgeSession {
   async readThread(input: { environmentId: string; threadId: string }) {
     try {
       const listed = await this.tools();
-      if (listed.tools?.some((tool) => tool.name === THREAD_READ_TOOL) !== true) return { available: false as const };
+      const tool = listed.tools?.find((item) => item.name === THREAD_READ_TOOL);
+      if (!tool) return { available: false as const };
       const result = await this.client.callTool({
         name: THREAD_READ_TOOL,
-        arguments: { environmentId: input.environmentId, threadId: input.threadId },
+        arguments: threadReadArguments(tool.inputSchema, input),
       });
       const view = parseThreadRead(toolPayload(result));
       if (!view) return { available: false as const };

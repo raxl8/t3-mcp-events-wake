@@ -11,6 +11,7 @@ import {
   pollParams,
   selectPollTypes,
   threadListArguments,
+  threadReadArguments,
   type PollRequest,
   type PollSelection,
 } from "../src/protocol.ts";
@@ -111,15 +112,14 @@ export class JsonRpcEventsSession implements EventsSession {
 
   async readThread(input: { environmentId: string; threadId: string }): Promise<ThreadReadResult> {
     try {
-      const listed = (await this.rpc("tools/list", {})) as { tools?: Array<{ name?: string }> };
-      const present = listed.tools?.some((tool) => tool.name === THREAD_READ_TOOL) === true;
-      if (!present) return { available: false };
+      const listed = (await this.rpc("tools/list", {})) as {
+        tools?: Array<{ name?: string; inputSchema?: unknown }>;
+      };
+      const tool = listed.tools?.find((item) => item.name === THREAD_READ_TOOL);
+      if (!tool) return { available: false };
       const result = (await this.rpc("tools/call", {
         name: THREAD_READ_TOOL,
-        arguments: {
-          environmentId: input.environmentId,
-          threadId: input.threadId,
-        },
+        arguments: threadReadArguments(tool.inputSchema, input),
       })) as { structuredContent?: unknown; content?: Array<{ type?: string; text?: string }> };
       const payload =
         result.structuredContent ??

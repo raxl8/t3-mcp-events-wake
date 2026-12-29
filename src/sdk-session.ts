@@ -22,6 +22,7 @@ import {
   pollParams,
   selectPollTypes,
   threadListArguments,
+  threadReadArguments,
   type ListedEventType,
   type PollRequest,
   type PollSelection,
@@ -250,14 +251,11 @@ export class SdkEventsSession implements EventsSession {
   async readThread(input: { environmentId: string; threadId: string }): Promise<ThreadReadResult> {
     try {
       const listed = await this.tools();
-      const present = listed.tools?.some((tool) => tool.name === THREAD_READ_TOOL) === true;
-      if (!present) return { available: false };
+      const tool = listed.tools?.find((item) => item.name === THREAD_READ_TOOL);
+      if (!tool) return { available: false };
       const result = await this.client.callTool({
         name: THREAD_READ_TOOL,
-        arguments: {
-          environmentId: input.environmentId,
-          threadId: input.threadId,
-        },
+        arguments: threadReadArguments(tool.inputSchema, input),
       });
       const view = parseThreadRead(toolPayload(result));
       if (!view) return { available: false };

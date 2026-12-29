@@ -5,7 +5,7 @@ export type PrUrl = string & { readonly [prUrlBrand]: typeof prUrlBrand };
 export const OUTCOMES = ["completed", "failed", "interrupted", "cancelled"] as const;
 export type Outcome = (typeof OUTCOMES)[number];
 
-export const INPUT_KINDS = ["user_input", "approval"] as const;
+export const INPUT_KINDS = ["user_input", "approval", "secret_request"] as const;
 export type InputKind = (typeof INPUT_KINDS)[number];
 
 export const WATCH_OUTCOMES = ["completed", "failed", "cancelled", "updated", "unknown"] as const;
@@ -19,7 +19,8 @@ export type TurnNotice =
 
 export type InputNotice =
   | { class: "user_question"; requestId: string | null }
-  | { class: "approval_reminder"; requestId: string | null };
+  | { class: "approval_reminder"; requestId: string | null }
+  | { class: "secret_request"; requestId: string | null };
 
 export type WatchNotice =
   | { class: "ci_succeeded"; prUrl: PrUrl | null }
@@ -42,7 +43,7 @@ export function isOutcome(value: string): value is Outcome {
 }
 
 export function isInputKind(value: string): value is InputKind {
-  return value === "user_input" || value === "approval";
+  return value === "user_input" || value === "approval" || value === "secret_request";
 }
 
 export function isWatchOutcome(value: string): value is WatchOutcome {
@@ -63,6 +64,7 @@ export function isNoticeClass(value: string): value is NoticeClass {
     case "ci_failed":
     case "user_question":
     case "approval_reminder":
+    case "secret_request":
     case "watch_noted":
       return true;
     default:
@@ -157,6 +159,8 @@ export function classifyInput(kind: InputKind, requestId: string | null): InputN
       return { class: "user_question", requestId };
     case "approval":
       return { class: "approval_reminder", requestId };
+    case "secret_request":
+      return { class: "secret_request", requestId };
     default: {
       const unreachable: never = kind;
       return unreachable;
@@ -203,6 +207,7 @@ export function activityAfter(current: Activity, notice: Notice): Activity {
       return "turn_ended";
     case "user_question":
     case "approval_reminder":
+    case "secret_request":
       return "needs_input";
     case "ci_succeeded":
     case "ci_failed":

@@ -68,6 +68,8 @@ export type NeedsInputBody = BodyBase & {
   requestId: string | null;
   outcome: null;
   kind: InputKind;
+  /** What the request asks for. `title` is the thread's own title. */
+  requestTitle?: string;
   notice: InputNotice;
 };
 
@@ -399,6 +401,7 @@ function childInputWake(
       runId: null,
       requestId,
       kind,
+      requestTitle: asString(data.requestTitle),
     }),
   };
 }
@@ -414,9 +417,11 @@ export function inputWake(
     runId: string | null;
     requestId: string | null;
     kind: InputKind;
+    requestTitle?: string | null;
   },
 ): Wake {
   const { threadId, environmentId } = registration;
+  const requestTitle = facts.requestTitle?.trim();
   return {
     dedupKey:
       facts.requestId === null
@@ -435,6 +440,7 @@ export function inputWake(
       requestId: facts.requestId,
       outcome: null,
       kind: facts.kind,
+      ...(requestTitle ? { requestTitle } : {}),
       untrusted: true,
       notice: classifyInput(facts.kind, facts.requestId),
     },
@@ -508,6 +514,7 @@ function ingestRequired(
         runId,
         requestId,
         kind: kindRaw,
+        requestTitle: asString(data.requestTitle),
       }),
     };
   }
@@ -612,6 +619,7 @@ export type ThreadListItem = {
   title: string | null;
   link: string | null;
   latestRunId: string | null;
+  status?: string;
   waitingForInput?: boolean;
   pendingBackgroundTasks?: ThreadBackgroundTaskView[];
 } & ThreadLineage;
@@ -632,6 +640,7 @@ export function parseThreadList(raw: unknown, fallbackEnvironmentId: string): Th
     const thread = asRecord(row.thread) ?? row;
     const threadId = asString(thread.threadId) ?? asString(thread.id);
     if (!threadId) continue;
+    const status = asString(thread.status);
     const waitingForInput = parseWaitingForInput(row, thread);
     const pendingBackgroundTasks = parsePendingBackgroundTasks(row, thread);
     items.push({
@@ -641,6 +650,7 @@ export function parseThreadList(raw: unknown, fallbackEnvironmentId: string): Th
       title: asString(thread.title),
       link: asString(thread.link),
       latestRunId: asString(thread.latestRunId),
+      ...(status === null ? {} : { status }),
       ...(waitingForInput === undefined ? {} : { waitingForInput }),
       ...(pendingBackgroundTasks.length > 0 ? { pendingBackgroundTasks } : {}),
       ...readLineage(thread, row),
@@ -658,6 +668,8 @@ export type ThreadRunView = {
 export type PendingRequestView = {
   requestId: string;
   kind: InputKind;
+  title?: string;
+  runId?: string;
 };
 
 export type ThreadReadView = {
@@ -704,6 +716,28 @@ function parsePendingRequests(
   return requests;
 }
 
+/**
+ * Secret cards that wait on a person. T3 lists them only as activity items and
+ * leaves them out of `pendingRequestCount`, so only the item's type and status decide.
+ */
+function parsePendingSecretRequests(
+  record: Record<string, unknown>,
+  thread: Record<string, unknown>,
+): PendingRequestView[] {
+  const raw = Array.isArray(record.items) ? record.items : Array.isArray(thread.items) ? thread.items : [];
+  const requests: PendingRequestView[] = [];
+  for (const entry of raw) {
+    const item = asRecord(entry);
+    if (item?.type !== "secret_request" || item.status !== "waiting") continue;
+    const requestId = asString(item.itemId) ?? asString(item.requestId) ?? asString(item.id);
+    if (!requestId) continue;
+    const title = asString(item.title)?.trim();
+    const runId = asString(item.runId);
+    requests.push({ requestId, kind: "secret_request", ...(title ? { title } : {}), ...(runId ? { runId } : {}) });
+  }
+  return requests;
+}
+
 export function parseThreadRead(raw: unknown): ThreadReadView | undefined {
   const record = asRecord(raw);
   if (!record) return undefined;
@@ -742,6 +776,11 @@ export function parseThreadRead(raw: unknown): ThreadReadView | undefined {
   for (const requestId of pendingQuestionRequestIds) {
     if (pendingRequests.some((request) => request.requestId === requestId)) continue;
     pendingRequests.push({ requestId, kind: "user_input" });
+  }
+  for (const secret of parsePendingSecretRequests(record, thread)) {
+    const index = pendingRequests.findIndex((request) => request.requestId === secret.requestId);
+    if (index < 0) pendingRequests.push(secret);
+    else pendingRequests[index] = { ...secret, ...pendingRequests[index], kind: "secret_request" };
   }
   return {
     projectId: asString(thread.projectId),
@@ -884,27 +923,47 @@ export function hasDeferredWaitingRun(
   return parked && isWaitingForDelegatedWork(view, run) && allows(whitelist, registration, run.runId);
 }
 
+/** One wake for each request that a snapshot shows open for the registered run. */
+export function pendingInputWakesFromSnapshot(
+  registration: Registration,
+  view: ThreadReadView,
+  occurredAt: string,
+): Wake[] {
+  const run = pickRun(registration, view) ?? null;
+  if (!hasPendingInput(view, run)) return [];
+  const facts = {
+    source: "snapshot",
+    eventId: null,
+    occurredAt,
+    projectId: view.projectId ?? registration.projectId,
+  } as const;
+  const fallbackRunId = run?.runId ?? registration.runId ?? view.latestRunId ?? view.activeRunId;
+  if (view.pendingRequests.length === 0) {
+    return [inputWake(registration, { ...facts, runId: fallbackRunId, requestId: null, kind: "user_input" })];
+  }
+  const pinned = registration.runId;
+  return view.pendingRequests
+    .filter((request) => pinned === null || !request.runId || sameRunId(pinned, request.runId))
+    .map((request) =>
+      inputWake(registration, {
+        ...facts,
+        runId: request.runId ?? fallbackRunId,
+        requestId: request.requestId,
+        kind: request.kind,
+        requestTitle: request.title,
+      }),
+    );
+}
+
 export function wakesFromSnapshot(
   registration: Registration,
   view: ThreadReadView,
   occurredAt: string,
 ): Wake[] {
   const run = pickRun(registration, view) ?? null;
-  const wakes: Wake[] = [];
   const settled = isWaitingForDelegatedWork(view, run)
     ? undefined
     : settledWakeFromSnapshot(registration, view, occurredAt);
-  if (settled) wakes.push(settled);
-  if (hasPendingInput(view, run)) {
-    const runId = run?.runId ?? registration.runId ?? view.latestRunId ?? view.activeRunId;
-    const projectId = view.projectId ?? registration.projectId;
-    const requests: Array<{ requestId: string | null; kind: InputKind }> =
-      view.pendingRequests.length > 0 ? view.pendingRequests : [{ requestId: null, kind: "user_input" }];
-    for (const request of requests) {
-      wakes.push(
-        inputWake(registration, { source: "snapshot", eventId: null, occurredAt, projectId, runId, ...request }),
-      );
-    }
-  }
-  return wakes;
+  const inputs = pendingInputWakesFromSnapshot(registration, view, occurredAt);
+  return settled ? [settled, ...inputs] : inputs;
 }

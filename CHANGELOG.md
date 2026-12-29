@@ -15,6 +15,7 @@ Node process: one wake when a thread's whole workstream settles.
 - An existing database gains the `held_workstream` and `held_workstream_quarantine` tables and an `outbox.settle_checked` column on first start. No rows are changed.
 - Delegated-task and subagent threads are no longer enrolled or read by snapshots unless `INCLUDE_SUBAGENT_CHILDREN` is true. User forks still are. A child's question wakes its registered parent. This also applies to the Worker.
 - Snapshot recovery runs after the live events on a truncated page, and no longer replays runs that ended long ago (`BRIDGE_SNAPSHOT_WAKE_MAX_AGE_MS`).
+- A pending T3 secret card sends one `thread.needs_input` with `kind` and `notice.class` `secret_request`, and the card's label in the new optional field `requestTitle`. Node reads active threads at most every 15 seconds to find it. The Worker finds it only in the snapshots it already takes. See [docs/protocol.md](docs/protocol.md#secret-requests).
 - New optional settings `BRIDGE_WAKE_FILTER`, `BRIDGE_FILTERED_LOG`, `BRIDGE_MAX_POLL_MS`, and `WORKSTREAM_*`. The wait between polls is now capped at 60 seconds by default.
 
 ## v0.9.2

@@ -179,6 +179,23 @@ export function threadListArguments(
   return args;
 }
 
+/** Enough recent items to reach an open request behind the activity around it. */
+const THREAD_READ_ITEM_LIMIT = 50;
+
+/** The default view leaves out activity items such as secret requests. */
+export function threadReadArguments(
+  schema: unknown,
+  input: { environmentId: string; threadId: string },
+): Record<string, unknown> {
+  const properties = asRecord(asRecord(schema)?.properties) ?? {};
+  return {
+    environmentId: input.environmentId,
+    threadId: input.threadId,
+    ...(Object.hasOwn(properties, "view") ? { view: "activity" } : {}),
+    ...(Object.hasOwn(properties, "limit") ? { limit: THREAD_READ_ITEM_LIMIT } : {}),
+  };
+}
+
 export function extensionAdvertised(extensions: unknown): boolean {
   const record = asRecord(extensions);
   return record !== undefined && Object.prototype.hasOwnProperty.call(record, "io.modelcontextprotocol/events");
