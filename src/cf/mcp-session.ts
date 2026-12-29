@@ -8,12 +8,11 @@ import {
 } from "@modelcontextprotocol/client";
 
 import type { CfConfig } from "./config.ts";
-import { EVENTS_EXTENSION, PROTOCOL_REVISION, parseThreadList, parseThreadRead } from "../domain.ts";
+import { EVENTS_EXTENSION, PROTOCOL_REVISION, parseThreadList } from "../domain.ts";
 import {
   EVENTS_LIST_METHOD,
   EVENTS_POLL_METHOD,
   THREAD_LIST_TOOL,
-  THREAD_READ_TOOL,
   extensionAdvertised,
   parseEventList,
   parsePollPage,
@@ -27,11 +26,12 @@ import {
   StaleCursorError,
   TransientError,
   isStaleCursorMessage,
+  type ThreadReadResult,
   type ThreadWaitInput,
   type ThreadWaitResult,
 } from "../session.ts";
 import { EVENTS_SUBSCRIBE_METHOD, EVENTS_UNSUBSCRIBE_METHOD } from "../subscribe.ts";
-import { requestThreadWait, toolPayload, type ToolResult } from "../tool-call.ts";
+import { requestThreadRead, requestThreadWait, toolPayload, type ToolResult } from "../tool-call.ts";
 import type { BridgeSession } from "./worker-core.ts";
 
 const looseResult = {
@@ -117,7 +117,7 @@ function optionalString(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
-class SdkBridgeSession implements BridgeSession {
+export class SdkBridgeSession implements BridgeSession {
   private toolsCache: { tools?: Array<{ name?: string; inputSchema?: unknown }> } | undefined;
   private readonly client: RpcClient;
 
@@ -173,21 +173,20 @@ class SdkBridgeSession implements BridgeSession {
     }
   }
 
-  async readThread(input: { environmentId: string; threadId: string }) {
+  async readThread(input: { environmentId: string; threadId: string }): Promise<ThreadReadResult> {
     try {
-      const listed = await this.tools();
-      if (listed.tools?.some((tool) => tool.name === THREAD_READ_TOOL) !== true) return { available: false as const };
-      const result = await this.client.callTool({
-        name: THREAD_READ_TOOL,
-        arguments: { environmentId: input.environmentId, threadId: input.threadId },
-      });
-      const view = parseThreadRead(toolPayload(result));
-      if (!view) return { available: false as const };
-      return { available: true as const, view };
+      return await requestThreadRead(
+        {
+          listTools: () => this.tools(),
+          callTool: (params) => this.client.callTool(params),
+          mapError: mapError,
+        },
+        input,
+      );
     } catch (error) {
       const mapped = mapError(error);
       if (mapped instanceof ReauthRequiredError) throw mapped;
-      return { available: false as const };
+      return { available: false };
     }
   }
 

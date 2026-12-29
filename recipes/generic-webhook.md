@@ -114,7 +114,7 @@ Optional routing fields are added only when the registration stored them: `title
 }
 ```
 
-`kind` is `user_input` (notice `user_question`) or `approval` (notice `approval_reminder`). A snapshot catch-up uses `source` `snapshot`, `eventId` null, `requestId` null, and `kind` `user_input`. `runId` may be null.
+`kind` is `user_input` (notice `user_question`), `approval` (notice `approval_reminder`), or `secret_request` (notice `secret_request`). `requestTitle` names the request when it has a title. A snapshot catch-up uses `source` `snapshot` and `eventId` null. When the snapshot does not name the request, `requestId` is null and `kind` is `user_input`. `runId` may be null.
 
 `pr.watch_wake`:
 

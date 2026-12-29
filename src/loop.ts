@@ -2,8 +2,10 @@ import { noteAuth } from "./auth-state.ts";
 import { postChannelWake } from "./channels.ts";
 import { iso, type Clock } from "./clock.ts";
 import {
+  DEFAULT_ACTIVE_THREAD_CHECK_INTERVAL_MS,
   DEFAULT_CIRCUIT_FAILURE_THRESHOLD,
   DEFAULT_DRAIN_BUDGET_MS,
+  DEFAULT_IDLE_THREAD_CHECK_INTERVAL_MS,
   DEFAULT_MAX_FAILURES_PER_HOUR,
   DEFAULT_POLL_MAX_INTERVAL_MS,
   DEFAULT_WORKSTREAM_RECHECK_INTERVAL_MS,
@@ -15,10 +17,12 @@ import {
   allows,
   hasDeferredTerminalSettle,
   hasDeferredWaitingRun,
+  hasPendingInput,
   ingestEvent,
   isChildThread,
   isSettledWake,
   isWaitingForDelegatedWork,
+  pendingInputWakesFromSnapshot,
   pickRun,
   settledWakeFromSnapshot,
   wakesFromSnapshot,
@@ -37,6 +41,7 @@ import {
 import type { PollArguments, PollSelection } from "./protocol.ts";
 import { writeRegistry } from "./registry.ts";
 import type { Logger } from "./redact.ts";
+import { sameRunId } from "./run-id.ts";
 import {
   ReauthRequiredError,
   StaleCursorError,
@@ -154,6 +159,8 @@ function createDeliveryGuard(config: Config): DeliveryGuard {
 type CycleState = {
   lastAutoEnrollAt?: number;
   lastPruneAt?: number;
+  /** When each registration was last read, by registration key. */
+  lastActiveCheckAt: Map<string, number>;
 };
 
 export type WakeCooldown = {
@@ -244,6 +251,48 @@ function capForHeld(waitMs: number, config: Config, store: Store): number {
   if (!store.hasHeldWorkstreams()) return waitMs;
   const intervalMs = config.workstreamRecheckIntervalMs ?? DEFAULT_WORKSTREAM_RECHECK_INTERVAL_MS;
   return Math.min(waitMs, Math.max(intervalMs > 0 ? intervalMs : config.pollIntervalMs, config.pollMinIntervalMs));
+}
+
+function activeCheckInterval(config: Config): number {
+  return config.activeThreadCheckIntervalMs ?? DEFAULT_ACTIVE_THREAD_CHECK_INTERVAL_MS;
+}
+
+function isActive(row: Registration): boolean {
+  return row.lastKnownStatus === "running" || row.lastKnownStatus === "needs_input";
+}
+
+/** An ended thread that no auto-enroll listing returns to `running` when its next turn starts. */
+function isUnwatchedIdle(config: Config, row: Registration): boolean {
+  return row.lastKnownStatus === "turn_ended" && row.runId === null && !enrollmentConfigured(config.enrollment);
+}
+
+function checkIntervalFor(config: Config, row: Registration): number {
+  const intervalMs = activeCheckInterval(config);
+  return isActive(row) || intervalMs === 0 ? intervalMs : DEFAULT_IDLE_THREAD_CHECK_INTERVAL_MS;
+}
+
+/**
+ * Threads that can open a request no event announces. A held thread is left
+ * out, because its own recheck reads it.
+ */
+function readableRegistrations({ config, store, log }: LoopInput): Registration[] {
+  return store
+    .listRegistrations()
+    .filter(
+      (row) =>
+        row.snapshotted &&
+        (isActive(row) || isUnwatchedIdle(config, row)) &&
+        (config.includeSubagentChildren || !isChildThread(row)) &&
+        allowsSnapshotRead(config.whitelist, row) &&
+        !isHeld(store, row, log),
+    );
+}
+
+/** While a thread is active, wake up in time to read it even if the server advises a long pause. */
+function capForActive(waitMs: number, input: LoopInput): number {
+  const intervalMs = activeCheckInterval(input.config);
+  if (intervalMs <= 0 || !readableRegistrations(input).some(isActive)) return waitMs;
+  return Math.min(waitMs, Math.max(intervalMs, input.config.pollMinIntervalMs));
 }
 
 function noteReady(ready: PollSelection, log: Logger): void {
@@ -338,7 +387,7 @@ async function runCyclesBody(input: LoopInput & { maxCycles: number }): Promise<
   let notedListSkip = false;
   const cooled = createWakeCooldown();
   const guard = createDeliveryGuard(config);
-  const cycleState: CycleState = {};
+  const cycleState: CycleState = { lastActiveCheckAt: new Map() };
   const settleContext = (): SettleContext => ({
     config,
     store,
@@ -371,17 +420,17 @@ async function runCyclesBody(input: LoopInput & { maxCycles: number }): Promise<
     }
     const registrations = store.listRegistrations();
     if (!store.isBootstrapped()) {
-      const deferred = await compensate(input, registrations, true, cooled, session, watchMode, guard);
+      const deferred = await compensate(input, registrations, true, cooled, session, watchMode, guard, cycleState);
       if (input.signal?.aborted) return;
       if (!deferred) store.transaction(() => store.setBootstrapped(iso(clock)));
     }
     const fresh = store.listRegistrations().filter((registration) => !registration.snapshotted);
     if (fresh.length > 0) {
-      await compensate(input, fresh, true, cooled, session, watchMode, guard);
+      await compensate(input, fresh, true, cooled, session, watchMode, guard, cycleState);
       if (input.signal?.aborted) return;
     }
     if (store.isGapPending()) {
-      const deferred = await compensate(input, store.listRegistrations(), false, cooled, session, watchMode, guard);
+      const deferred = await compensate(input, store.listRegistrations(), false, cooled, session, watchMode, guard, cycleState);
       if (input.signal?.aborted) return;
       if (!deferred) store.setGapPending(false);
     }
@@ -396,7 +445,7 @@ async function runCyclesBody(input: LoopInput & { maxCycles: number }): Promise<
       let cursor = store.getCursor(eventType);
       for (let pageIndex = 0; pageIndex < MAX_HAS_MORE; pageIndex += 1) {
         if (input.signal?.aborted) return;
-        const page = await readPage(input, session, eventType, argumentsObject, cursor, cooled, guard, (next) => {
+        const page = await readPage(input, session, eventType, argumentsObject, cursor, cooled, guard, cycleState, (next) => {
           session = next.session;
           pollTypes = next.ready.pollTypes;
           watchMode = next.ready.watch;
@@ -471,7 +520,7 @@ async function runCyclesBody(input: LoopInput & { maxCycles: number }): Promise<
         await drain(input, cooled, guard);
         if (page.truncated) {
           // Live events on this page are already out. Now recover what the gap hid.
-          const deferred = await compensate(input, store.listRegistrations(), false, cooled, session, watchMode, guard);
+          const deferred = await compensate(input, store.listRegistrations(), false, cooled, session, watchMode, guard, cycleState);
           if (input.signal?.aborted) return;
           if (!deferred) store.setGapPending(false);
         }
@@ -501,9 +550,88 @@ async function runCyclesBody(input: LoopInput & { maxCycles: number }): Promise<
       publish(config, store, iso(clock));
       await drain(input, cooled, guard);
     }
+    if (await checkActiveThreads(input, session, cycleState, checked)) {
+      publish(config, store, iso(clock));
+      await drain(input, cooled, guard);
+    }
+    if (input.signal?.aborted) return;
     checked.clear();
-    await clock.sleep(capForHeld(waitMs, config, store), input.signal);
+    await clock.sleep(capForActive(capForHeld(waitMs, config, store), input), input.signal);
   }
+}
+
+/**
+ * Read threads for requests that T3 sends no event for, such as a secret card.
+ * Settles stay with the event and gap paths. Returns true when a registration
+ * changed.
+ */
+async function checkActiveThreads(
+  input: LoopInput,
+  session: EventsSession,
+  state: CycleState,
+  checked: ReadonlySet<string>,
+): Promise<boolean> {
+  const { config, store, clock } = input;
+  const lastChecks = state.lastActiveCheckAt;
+  const registered = new Set(store.listRegistrations().map(registrationKey));
+  for (const key of lastChecks.keys()) {
+    if (!registered.has(key)) lastChecks.delete(key);
+  }
+  let changed = false;
+  for (const registration of readableRegistrations(input)) {
+    if (input.signal?.aborted) return changed;
+    const key = registrationKey(registration);
+    if (checked.has(key)) continue;
+    const now = clock.now();
+    // The first sight only starts the interval, so a restart does not read every active thread at once.
+    const last = lastChecks.get(key) ?? now;
+    lastChecks.set(key, last);
+    if (now - last < checkIntervalFor(config, registration)) continue;
+    lastChecks.set(key, now);
+    let read: ThreadReadResult;
+    try {
+      read = await session.readThread({ environmentId: registration.environmentId, threadId: registration.threadId });
+    } catch (error) {
+      if (input.signal?.aborted || !(error instanceof TransientError)) throw error;
+      continue;
+    }
+    if (input.signal?.aborted) return changed;
+    if (!read.available) continue;
+    if (acceptActiveView(input, registration, read.view)) changed = true;
+  }
+  return changed;
+}
+
+/**
+ * Queue the secret requests that a read shows. Events and gap snapshots carry
+ * every other question. Returns true when the registration changed.
+ */
+function acceptActiveView(input: LoopInput, matched: Registration, view: ThreadReadView): boolean {
+  const { config, store } = input;
+  if (!config.includeSubagentChildren && isChildThread({ ...view, threadId: matched.threadId })) return false;
+  const now = iso(input.clock);
+  return store.transaction(() => {
+    // The thread can be unregistered while the read is in flight.
+    const current = store.listRegistrations().find((row) => sameRegistration(row, matched));
+    if (!current) return false;
+    let next = current.lastKnownStatus === "turn_ended" && startedNewRound(current, view) ? newRound(current) : current;
+    for (const wake of pendingInputWakesFromSnapshot(current, view, now)) {
+      if (wake.body.eventType !== "thread.needs_input" || wake.body.kind !== "secret_request") continue;
+      if (!allows(config.whitelist, current, wake.body.runId)) continue;
+      markNeedsAlexian(wake, view);
+      const routed = withRouting(wake, current);
+      const accepted = store.acceptWake(routed, now, targetFor(config, current, routed.body.projectId));
+      if (accepted || next.lastKnownStatus !== "needs_input") next = nextRegistration(next, wake, view);
+    }
+    const resumed =
+      current.lastKnownStatus === "needs_input" &&
+      !hasPendingInput(view, pickRun(current, view) ?? null) &&
+      (view.activeRunId !== null || view.status === "running");
+    if (resumed) next = { ...next, lastKnownStatus: "running" };
+    if (next === current) return false;
+    store.upsertRegistration(next);
+    return true;
+  });
 }
 
 /** Check one live settled turn. Returns true when a wake was queued for it. */
@@ -534,6 +662,7 @@ async function readPage(
   cursor: string | null,
   cooled: WakeCooldown,
   guard: DeliveryGuard,
+  state: CycleState,
   replace: (opened: { session: EventsSession; ready: PollSelection }) => void,
   watchOf: () => PollSelection["watch"],
 ): Promise<Awaited<ReturnType<EventsSession["poll"]>> | undefined> {
@@ -565,7 +694,7 @@ async function readPage(
         log.log(`stale cursor type=${eventType}`);
         input.store.setGapPending(true);
         const rows = input.store.listRegistrations();
-        const deferred = await compensate(input, rows, false, cooled, current, watchOf(), guard);
+        const deferred = await compensate(input, rows, false, cooled, current, watchOf(), guard, state);
         if (input.signal?.aborted) return undefined;
         if (!deferred) input.store.setGapPending(false);
         continue;
@@ -588,6 +717,21 @@ function pruneIfDue(input: LoopInput, state: CycleState): void {
   state.lastPruneAt = now;
   const cutoff = historyCutoff(now, input.config.retentionDays);
   input.store.pruneHistory(cutoff.outboxBefore, cutoff.inboxBefore);
+}
+
+/** T3 shows a turn after the one that this registration recorded as ended. */
+function startedNewRound(
+  row: Registration,
+  thread: { status?: string | null; latestRunId: string | null; activeRunId?: string | null },
+): boolean {
+  if (thread.status === "running" || thread.activeRunId) return true;
+  return (
+    thread.latestRunId !== null && row.settledRunId !== null && !sameRunId(thread.latestRunId, row.settledRunId)
+  );
+}
+
+function newRound(row: Registration): Registration {
+  return { ...row, lastKnownStatus: "running", lastOutcome: null, lastNoticeClass: null, prWatchEnded: false };
 }
 
 async function autoEnroll(
@@ -625,6 +769,7 @@ async function autoEnroll(
   const existing = input.store.listRegistrations();
   const now = iso(input.clock);
   let added = 0;
+  let resumed = 0;
   input.store.transaction(() => {
     for (const thread of listed.threads) {
       const environmentId = thread.environmentId || input.config.environmentId;
@@ -632,10 +777,16 @@ async function autoEnroll(
       if (!environmentId || !candidate.threadId) continue;
       if (!enrollmentMatches(rules, candidate) || !enrollmentVisible(input.config.whitelist, candidate)) continue;
       if (!input.config.includeSubagentChildren && isChildThread(candidate)) continue;
-      const already = existing.some(
+      const rows = existing.filter(
         (row) => row.environmentId === environmentId && row.threadId === candidate.threadId,
       );
-      if (already) continue;
+      if (rows.length > 0) {
+        const ended = rows.find((row) => row.runId === null && row.lastKnownStatus === "turn_ended");
+        if (!ended || !startedNewRound(ended, candidate)) continue;
+        input.store.upsertRegistration(newRound(ended));
+        resumed += 1;
+        continue;
+      }
       const retired = input.store.getRetiredThread(environmentId, candidate.threadId);
       if (retired) {
         const latest = candidate.latestRunId;
@@ -659,8 +810,8 @@ async function autoEnroll(
       added += 1;
     }
   });
-  if (added > 0) {
-    input.log.log(`auto-enroll added=${added}`);
+  if (added > 0) input.log.log(`auto-enroll added=${added}`);
+  if (added > 0 || resumed > 0) {
     publish(input.config, input.store, now);
   }
 }
@@ -725,6 +876,7 @@ async function compensate(
   session: EventsSession,
   watch: PollSelection["watch"],
   guard: DeliveryGuard,
+  state: CycleState,
 ): Promise<boolean> {
   const now = iso(input.clock);
   let deferred = false;
@@ -753,6 +905,7 @@ async function compensate(
       input.log.log("thread snapshot skipped, t3_thread_read is unavailable");
       continue;
     }
+    state.lastActiveCheckAt.set(registrationKey(registration), input.clock.now());
     reads.push({ registration, view: read.view });
   }
   const { config, store, log } = input;

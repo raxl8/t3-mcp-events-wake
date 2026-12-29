@@ -7,10 +7,11 @@ import {
 } from "./config.ts";
 import {
   allows,
-  hasPendingInput,
   inputWake,
   isWaitingForDelegatedWork,
+  pendingInputWakesFromSnapshot,
   pickRun,
+  requestIsForRegistration,
   settledDedupKey,
   type Registration,
   type SettledWake,
@@ -285,20 +286,25 @@ function queueInputs(
     if (!liveHold(ctx, held)) return;
     let registration = currentRegistration(store, held);
     if (!registration) return;
-    if (!allows(config.whitelist, registration, runId)) {
-      if (held.lastReason?.endsWith("pending")) return;
-      ctx.log.log(`workstream input filtered_by_whitelist thread=${held.threadId} run=${runId}`);
-      return;
-    }
     for (const requestId of requestIds.length > 0 ? requestIds : [null]) {
+      const pending = view?.pendingRequests.find((request) => request.requestId === requestId);
+      if (pending && !requestIsForRegistration(registration, pending)) continue;
+      const requestRunId = pending?.runId ?? runId;
+      if (!allows(config.whitelist, registration, requestRunId)) {
+        if (!held.lastReason?.endsWith("pending")) {
+          ctx.log.log(`workstream input filtered_by_whitelist thread=${held.threadId} run=${requestRunId}`);
+        }
+        continue;
+      }
       const wake = inputWake(registration, {
         source: "snapshot",
         eventId: null,
         occurredAt: now,
         projectId: view?.projectId ?? registration.projectId,
-        runId,
+        runId: requestRunId,
         requestId,
-        kind: view?.pendingRequests.find((request) => request.requestId === requestId)?.kind ?? "user_input",
+        kind: pending?.kind ?? "user_input",
+        requestTitle: pending?.title,
       });
       const routed = withRouting(wake, registration);
       if (!store.acceptWake(routed, now, targetFor(config, registration, routed.body.projectId))) continue;
@@ -331,17 +337,38 @@ function heldRun(ctx: SettleContext, held: HeldWorkstream, view: ThreadReadView)
   return registration ? (pickRun(registration, view) ?? null) : undefined;
 }
 
+/** The runs that ask for input in the view. A registration for one run leaves out the requests of other runs. */
+function askingRuns(ctx: SettleContext, held: HeldWorkstream, view: ThreadReadView): Array<string | null> {
+  const registration = currentRegistration(ctx.store, held);
+  if (!registration) return [];
+  return pendingInputWakesFromSnapshot(registration, view, "").map((wake) => wake.body.runId);
+}
+
+/** Whether the view shows a question that this registration may send. */
+function hasSendableInput(ctx: SettleContext, held: HeldWorkstream, view: ThreadReadView): boolean {
+  const registration = currentRegistration(ctx.store, held);
+  if (!registration) return false;
+  return askingRuns(ctx, held, view).some((runId) => allows(ctx.config.whitelist, registration, runId));
+}
+
+/** Every request a view names, each once. */
+function namedRequestIds(view: ThreadReadView): string[] {
+  return [...new Set([...view.pendingQuestionRequestIds, ...view.pendingRequests.map((request) => request.requestId)])];
+}
+
+/** The run a question belongs to when the view does not say. */
+function askingRunId(held: HeldWorkstream, view: ThreadReadView): string {
+  return view.activeRunId ?? view.latestRunId ?? held.triggerRunId;
+}
+
 /** Keep holding a thread whose work still runs, and send any question that the view shows. */
 function keepActive(ctx: SettleContext, held: HeldWorkstream, view: ThreadReadView | undefined): void {
   const { threadId } = held;
   const latestRunId = view?.latestRunId ?? null;
   const owned = latestRunId !== null && parseRunOrdinalForThread(threadId, latestRunId) !== null;
   const patch = { lastSeenRunId: owned ? latestRunId : null };
-  if (view && hasPendingInput(view, heldRun(ctx, held, view))) {
-    const requestIds = [
-      ...new Set([...view.pendingQuestionRequestIds, ...view.pendingRequests.map((request) => request.requestId)]),
-    ];
-    queueInputs(ctx, held, requestIds, view.activeRunId ?? latestRunId ?? held.triggerRunId, view);
+  if (view && askingRuns(ctx, held, view).length > 0) {
+    queueInputs(ctx, held, namedRequestIds(view), askingRunId(held, view), view);
     keepHeld(ctx, held, "blocking input pending", patch);
     return;
   }
@@ -351,7 +378,9 @@ function keepActive(ctx: SettleContext, held: HeldWorkstream, view: ThreadReadVi
 /**
  * Decide a check that `t3_thread_wait` could not answer. A thread that still
  * shows delegated work stays held for as long as it does. Otherwise a `final`
- * failure ends the hold at once, and any other one counts toward the limit.
+ * failure ends the hold at once, and any other one counts toward the limit. An
+ * open question keeps the hold through a failure that is not final, and goes
+ * out before the settle of a final one.
  */
 async function concludeWithoutWait(
   ctx: SettleContext,
@@ -367,6 +396,17 @@ async function concludeWithoutWait(
   if (read?.available && isWaitingForDelegatedWork(read.view, heldRun(ctx, held, read.view))) {
     keepActive(ctx, held, read.view);
     return false;
+  }
+  if (read?.available && hasSendableInput(ctx, held, read.view)) {
+    const { view } = read;
+    if (!final) {
+      keepActive(ctx, held, view);
+      return false;
+    }
+    // An unnamed question is left to its event, which has the id that keeps it to one wake.
+    const requestIds = namedRequestIds(view);
+    if (requestIds.length > 0) queueInputs(ctx, held, requestIds, askingRunId(held, view), view);
+    return deliverFallback(ctx, held, reason, { facts: view, deferRetire: true });
   }
   // A read that failed cannot rule out delegated work, so it does not end the hold on its own.
   if (final && read) return deliverFallback(ctx, held, reason, options);
@@ -404,7 +444,12 @@ export async function evaluateHeldSettle(
     return concludeWithoutWait(ctx, held, "t3_thread_wait answered for a different thread", options, false);
   }
   if (wait.pendingQuestionRequestIds.length > 0) {
-    queueInputs(ctx, held, wait.pendingQuestionRequestIds, wait.runId ?? held.triggerRunId);
+    // The wait never names a secret card, so one that is open beside the question shows only in a read.
+    const read = await readHeldThread(ctx, held);
+    if (ctx.signal?.aborted) return false;
+    const view = read?.available ? read.view : undefined;
+    const requestIds = [...new Set([...wait.pendingQuestionRequestIds, ...(view ? namedRequestIds(view) : [])])];
+    queueInputs(ctx, held, requestIds, wait.runId ?? held.triggerRunId, view);
     if (held.lastReason !== "delegated question pending") {
       ctx.log.log(
         `workstream delegated_question thread=${threadId} requests=${wait.pendingQuestionRequestIds.join(",")}`,

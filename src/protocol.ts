@@ -179,6 +179,28 @@ export function threadListArguments(
   return args;
 }
 
+/** The most items T3 returns in one page. */
+const THREAD_READ_ITEM_LIMIT = 100;
+
+export function schemaHasInput(schema: unknown, name: string): boolean {
+  return Object.hasOwn(asRecord(asRecord(schema)?.properties) ?? {}, name);
+}
+
+/** The default view leaves out activity items such as secret requests. */
+export function threadReadArguments(
+  schema: unknown,
+  input: { environmentId: string; threadId: string; beforePosition?: number },
+): Record<string, unknown> {
+  const has = (name: string) => schemaHasInput(schema, name);
+  return {
+    environmentId: input.environmentId,
+    threadId: input.threadId,
+    ...(has("view") ? { view: "activity" } : {}),
+    ...(has("limit") ? { limit: THREAD_READ_ITEM_LIMIT } : {}),
+    ...(input.beforePosition !== undefined && has("beforePosition") ? { beforePosition: input.beforePosition } : {}),
+  };
+}
+
 export function extensionAdvertised(extensions: unknown): boolean {
   const record = asRecord(extensions);
   return record !== undefined && Object.prototype.hasOwnProperty.call(record, "io.modelcontextprotocol/events");
