@@ -5,6 +5,7 @@ import {
   DEFAULT_ACTIVE_THREAD_CHECK_INTERVAL_MS,
   DEFAULT_CIRCUIT_FAILURE_THRESHOLD,
   DEFAULT_DRAIN_BUDGET_MS,
+  DEFAULT_IDLE_THREAD_CHECK_INTERVAL_MS,
   DEFAULT_MAX_FAILURES_PER_HOUR,
   DEFAULT_POLL_MAX_INTERVAL_MS,
   DEFAULT_WORKSTREAM_RECHECK_INTERVAL_MS,
@@ -28,7 +29,6 @@ import {
   type PollEventType,
   type Registration,
   type SettledWake,
-  type ThreadListItem,
   type ThreadReadView,
   type Wake,
 } from "./domain.ts";
@@ -257,17 +257,31 @@ function activeCheckInterval(config: Config): number {
   return config.activeThreadCheckIntervalMs ?? DEFAULT_ACTIVE_THREAD_CHECK_INTERVAL_MS;
 }
 
+function isActive(row: Registration): boolean {
+  return row.lastKnownStatus === "running" || row.lastKnownStatus === "needs_input";
+}
+
+/** An ended thread that no auto-enroll listing returns to `running` when its next turn starts. */
+function isUnwatchedIdle(config: Config, row: Registration): boolean {
+  return row.lastKnownStatus === "turn_ended" && row.runId === null && !enrollmentConfigured(config.enrollment);
+}
+
+function checkIntervalFor(config: Config, row: Registration): number {
+  const intervalMs = activeCheckInterval(config);
+  return isActive(row) || intervalMs === 0 ? intervalMs : DEFAULT_IDLE_THREAD_CHECK_INTERVAL_MS;
+}
+
 /**
  * Threads that can open a request no event announces. A held thread is left
  * out, because its own recheck reads it.
  */
-function activeRegistrations({ config, store, log }: LoopInput): Registration[] {
+function readableRegistrations({ config, store, log }: LoopInput): Registration[] {
   return store
     .listRegistrations()
     .filter(
       (row) =>
         row.snapshotted &&
-        (row.lastKnownStatus === "running" || row.lastKnownStatus === "needs_input") &&
+        (isActive(row) || isUnwatchedIdle(config, row)) &&
         (config.includeSubagentChildren || !isChildThread(row)) &&
         allowsSnapshotRead(config.whitelist, row) &&
         !isHeld(store, row, log),
@@ -277,7 +291,7 @@ function activeRegistrations({ config, store, log }: LoopInput): Registration[] 
 /** While a thread is active, wake up in time to read it even if the server advises a long pause. */
 function capForActive(waitMs: number, input: LoopInput): number {
   const intervalMs = activeCheckInterval(input.config);
-  if (intervalMs <= 0 || activeRegistrations(input).length === 0) return waitMs;
+  if (intervalMs <= 0 || !readableRegistrations(input).some(isActive)) return waitMs;
   return Math.min(waitMs, Math.max(intervalMs, input.config.pollMinIntervalMs));
 }
 
@@ -547,9 +561,9 @@ async function runCyclesBody(input: LoopInput & { maxCycles: number }): Promise<
 }
 
 /**
- * Read active threads for requests that T3 sends no event for, such as a
- * secret card. Settles stay with the event and gap paths. Returns true when a
- * registration changed.
+ * Read threads for requests that T3 sends no event for, such as a secret card.
+ * Settles stay with the event and gap paths. Returns true when a registration
+ * changed.
  */
 async function checkActiveThreads(
   input: LoopInput,
@@ -564,7 +578,7 @@ async function checkActiveThreads(
     if (!registered.has(key)) lastChecks.delete(key);
   }
   let changed = false;
-  for (const registration of activeRegistrations(input)) {
+  for (const registration of readableRegistrations(input)) {
     if (input.signal?.aborted) return changed;
     const key = registrationKey(registration);
     if (checked.has(key)) continue;
@@ -572,7 +586,7 @@ async function checkActiveThreads(
     // The first sight only starts the interval, so a restart does not read every active thread at once.
     const last = lastChecks.get(key) ?? now;
     lastChecks.set(key, last);
-    if (now - last < activeCheckInterval(config)) continue;
+    if (now - last < checkIntervalFor(config, registration)) continue;
     lastChecks.set(key, now);
     let read: ThreadReadResult;
     try {
@@ -588,7 +602,10 @@ async function checkActiveThreads(
   return changed;
 }
 
-/** Queue the requests that a read of an active thread shows. Returns true when the registration changed. */
+/**
+ * Queue the secret requests that a read shows. Events and gap snapshots carry
+ * every other question. Returns true when the registration changed.
+ */
 function acceptActiveView(input: LoopInput, matched: Registration, view: ThreadReadView): boolean {
   const { config, store } = input;
   if (!config.includeSubagentChildren && isChildThread({ ...view, threadId: matched.threadId })) return false;
@@ -597,8 +614,9 @@ function acceptActiveView(input: LoopInput, matched: Registration, view: ThreadR
     // The thread can be unregistered while the read is in flight.
     const current = store.listRegistrations().find((row) => sameRegistration(row, matched));
     if (!current) return false;
-    let next = current;
+    let next = current.lastKnownStatus === "turn_ended" && startedNewRound(current, view) ? newRound(current) : current;
     for (const wake of pendingInputWakesFromSnapshot(current, view, now)) {
+      if (wake.body.eventType !== "thread.needs_input" || wake.body.kind !== "secret_request") continue;
       if (!allows(config.whitelist, current, wake.body.runId)) continue;
       markNeedsAlexian(wake, view);
       const routed = withRouting(wake, current);
@@ -701,12 +719,19 @@ function pruneIfDue(input: LoopInput, state: CycleState): void {
   input.store.pruneHistory(cutoff.outboxBefore, cutoff.inboxBefore);
 }
 
-/** The thread list shows a turn after the one that this registration recorded as ended. */
-function startedNewRound(row: Registration, thread: ThreadListItem): boolean {
-  if (thread.status === "running") return true;
+/** T3 shows a turn after the one that this registration recorded as ended. */
+function startedNewRound(
+  row: Registration,
+  thread: { status?: string | null; latestRunId: string | null; activeRunId?: string | null },
+): boolean {
+  if (thread.status === "running" || thread.activeRunId) return true;
   return (
     thread.latestRunId !== null && row.settledRunId !== null && !sameRunId(thread.latestRunId, row.settledRunId)
   );
+}
+
+function newRound(row: Registration): Registration {
+  return { ...row, lastKnownStatus: "running", lastOutcome: null, lastNoticeClass: null, prWatchEnded: false };
 }
 
 async function autoEnroll(
@@ -758,13 +783,7 @@ async function autoEnroll(
       if (rows.length > 0) {
         const ended = rows.find((row) => row.runId === null && row.lastKnownStatus === "turn_ended");
         if (!ended || !startedNewRound(ended, candidate)) continue;
-        input.store.upsertRegistration({
-          ...ended,
-          lastKnownStatus: "running",
-          lastOutcome: null,
-          lastNoticeClass: null,
-          prWatchEnded: false,
-        });
+        input.store.upsertRegistration(newRound(ended));
         resumed += 1;
         continue;
       }

@@ -9,20 +9,18 @@ import {
 } from "@modelcontextprotocol/client";
 
 import type { Config } from "./config.ts";
-import { EVENTS_EXTENSION, PROTOCOL_REVISION, parseThreadList, parseThreadRead } from "./domain.ts";
+import { EVENTS_EXTENSION, PROTOCOL_REVISION, parseThreadList } from "./domain.ts";
 import { assertCallbackState, FileOAuthClientProvider } from "./oauth-file.ts";
 import {
   EVENTS_LIST_METHOD,
   EVENTS_POLL_METHOD,
   THREAD_LIST_TOOL,
-  THREAD_READ_TOOL,
   extensionAdvertised,
   parseEventList,
   parsePollPage,
   pollParams,
   selectPollTypes,
   threadListArguments,
-  threadReadArguments,
   type ListedEventType,
   type PollRequest,
   type PollSelection,
@@ -40,7 +38,7 @@ import {
   type ThreadWaitInput,
   type ThreadWaitResult,
 } from "./session.ts";
-import { requestThreadWait, toolPayload, type ToolResult } from "./tool-call.ts";
+import { requestThreadRead, requestThreadWait, toolPayload, type ToolResult } from "./tool-call.ts";
 
 function asRpcClient(client: Client): RpcClient {
   return client as unknown as RpcClient;
@@ -250,16 +248,14 @@ export class SdkEventsSession implements EventsSession {
 
   async readThread(input: { environmentId: string; threadId: string }): Promise<ThreadReadResult> {
     try {
-      const listed = await this.tools();
-      const tool = listed.tools?.find((item) => item.name === THREAD_READ_TOOL);
-      if (!tool) return { available: false };
-      const result = await this.client.callTool({
-        name: THREAD_READ_TOOL,
-        arguments: threadReadArguments(tool.inputSchema, input),
-      });
-      const view = parseThreadRead(toolPayload(result));
-      if (!view) return { available: false };
-      return { available: true, view };
+      return await requestThreadRead(
+        {
+          listTools: () => this.tools(),
+          callTool: (params) => this.client.callTool(params),
+          mapError: mapSdkError,
+        },
+        input,
+      );
     } catch (error) {
       const mapped = mapSdkError(error);
       if (

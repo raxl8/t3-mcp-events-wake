@@ -179,20 +179,25 @@ export function threadListArguments(
   return args;
 }
 
-/** Enough recent items to reach an open request behind the activity around it. */
-const THREAD_READ_ITEM_LIMIT = 50;
+/** The most items T3 returns in one page. */
+const THREAD_READ_ITEM_LIMIT = 100;
+
+export function schemaHasInput(schema: unknown, name: string): boolean {
+  return Object.hasOwn(asRecord(asRecord(schema)?.properties) ?? {}, name);
+}
 
 /** The default view leaves out activity items such as secret requests. */
 export function threadReadArguments(
   schema: unknown,
-  input: { environmentId: string; threadId: string },
+  input: { environmentId: string; threadId: string; beforePosition?: number },
 ): Record<string, unknown> {
-  const properties = asRecord(asRecord(schema)?.properties) ?? {};
+  const has = (name: string) => schemaHasInput(schema, name);
   return {
     environmentId: input.environmentId,
     threadId: input.threadId,
-    ...(Object.hasOwn(properties, "view") ? { view: "activity" } : {}),
-    ...(Object.hasOwn(properties, "limit") ? { limit: THREAD_READ_ITEM_LIMIT } : {}),
+    ...(has("view") ? { view: "activity" } : {}),
+    ...(has("limit") ? { limit: THREAD_READ_ITEM_LIMIT } : {}),
+    ...(input.beforePosition !== undefined && has("beforePosition") ? { beforePosition: input.beforePosition } : {}),
   };
 }
 

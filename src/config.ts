@@ -75,6 +75,8 @@ export const DEFAULT_WORKSTREAM_WAIT_TIMEOUT_MS = 100;
 export const DEFAULT_WORKSTREAM_RECHECK_INTERVAL_MS = 0;
 export const DEFAULT_WORKSTREAM_MAX_PROBE_FAILURES = 3;
 export const DEFAULT_ACTIVE_THREAD_CHECK_INTERVAL_MS = 15_000;
+/** How often an ended thread is read for a new turn when auto-enroll does not watch for one. */
+export const DEFAULT_IDLE_THREAD_CHECK_INTERVAL_MS = 30_000;
 
 export type ConfigEnv = Record<string, string | undefined>;
 

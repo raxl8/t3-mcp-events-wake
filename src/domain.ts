@@ -716,6 +716,46 @@ function parsePendingRequests(
   return requests;
 }
 
+function activityItems(record: Record<string, unknown>, thread: Record<string, unknown>): unknown[] {
+  if (Array.isArray(record.items)) return record.items;
+  return Array.isArray(thread.items) ? thread.items : [];
+}
+
+/** Add secret cards to a list of requests. A card that T3 also lists as an ordinary request stays one request. */
+export function withSecretRequests(
+  requests: readonly PendingRequestView[],
+  secrets: readonly PendingRequestView[],
+): PendingRequestView[] {
+  const merged = [...requests];
+  for (const secret of secrets) {
+    const index = merged.findIndex((request) => request.requestId === secret.requestId);
+    if (index < 0) merged.push(secret);
+    else merged[index] = { ...secret, ...merged[index], kind: "secret_request" };
+  }
+  return merged;
+}
+
+/**
+ * Where the page of items before this one ends. Null when there is no such
+ * page, or when this page already reaches back past the start of `runId`.
+ */
+export function earlierItemsPosition(raw: unknown, runId: string): number | null {
+  const record = asRecord(raw);
+  if (record?.hasMore !== true) return null;
+  const position = record.earlierPosition;
+  if (typeof position !== "number" || !Number.isInteger(position) || position <= 0) return null;
+  const items = activityItems(record, asRecord(record.thread) ?? record)
+    .map(asRecord)
+    .filter((item) => item !== undefined);
+  const [first, ...rest] = items;
+  if (!first) return null;
+  const positionOf = (item: Record<string, unknown>) =>
+    typeof item.position === "number" ? item.position : Number.POSITIVE_INFINITY;
+  const oldest = rest.reduce((left, right) => (positionOf(right) < positionOf(left) ? right : left), first);
+  const oldestRunId = asString(oldest.runId);
+  return oldestRunId === null || sameRunId(oldestRunId, runId) ? position : null;
+}
+
 /**
  * Secret cards that wait on a person. T3 lists them only as activity items and
  * leaves them out of `pendingRequestCount`, so only the item's type and status decide.
@@ -724,9 +764,8 @@ function parsePendingSecretRequests(
   record: Record<string, unknown>,
   thread: Record<string, unknown>,
 ): PendingRequestView[] {
-  const raw = Array.isArray(record.items) ? record.items : Array.isArray(thread.items) ? thread.items : [];
   const requests: PendingRequestView[] = [];
-  for (const entry of raw) {
+  for (const entry of activityItems(record, thread)) {
     const item = asRecord(entry);
     if (item?.type !== "secret_request" || item.status !== "waiting") continue;
     const requestId = asString(item.itemId) ?? asString(item.requestId) ?? asString(item.id);
@@ -777,11 +816,6 @@ export function parseThreadRead(raw: unknown): ThreadReadView | undefined {
     if (pendingRequests.some((request) => request.requestId === requestId)) continue;
     pendingRequests.push({ requestId, kind: "user_input" });
   }
-  for (const secret of parsePendingSecretRequests(record, thread)) {
-    const index = pendingRequests.findIndex((request) => request.requestId === secret.requestId);
-    if (index < 0) pendingRequests.push(secret);
-    else pendingRequests[index] = { ...secret, ...pendingRequests[index], kind: "secret_request" };
-  }
   return {
     projectId: asString(thread.projectId),
     title: asString(thread.title),
@@ -790,7 +824,7 @@ export function parseThreadRead(raw: unknown): ThreadReadView | undefined {
     latestRunId: asString(thread.latestRunId),
     activeRunId: asString(thread.activeRunId),
     pendingRequestCount: hasPendingCount && pending > 0 ? pending : 0,
-    pendingRequests,
+    pendingRequests: withSecretRequests(pendingRequests, parsePendingSecretRequests(record, thread)),
     pendingQuestionRequestIds,
     recentRuns,
     pendingBackgroundTasks: parsePendingBackgroundTasks(record, thread),
@@ -923,6 +957,14 @@ export function hasDeferredWaitingRun(
   return parked && isWaitingForDelegatedWork(view, run) && allows(whitelist, registration, run.runId);
 }
 
+/** Whether a request can belong to the registered run. A request without a run id can. */
+export function requestIsForRegistration(
+  registration: Pick<Registration, "runId">,
+  request: Pick<PendingRequestView, "runId">,
+): boolean {
+  return registration.runId === null || !request.runId || sameRunId(registration.runId, request.runId);
+}
+
 /** One wake for each request that a snapshot shows open for the registered run. */
 export function pendingInputWakesFromSnapshot(
   registration: Registration,
@@ -941,9 +983,8 @@ export function pendingInputWakesFromSnapshot(
   if (view.pendingRequests.length === 0) {
     return [inputWake(registration, { ...facts, runId: fallbackRunId, requestId: null, kind: "user_input" })];
   }
-  const pinned = registration.runId;
   return view.pendingRequests
-    .filter((request) => pinned === null || !request.runId || sameRunId(pinned, request.runId))
+    .filter((request) => requestIsForRegistration(registration, request))
     .map((request) =>
       inputWake(registration, {
         ...facts,

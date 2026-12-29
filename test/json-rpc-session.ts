@@ -1,17 +1,15 @@
 import { createServer } from "node:http";
 
-import { parseThreadList, parseThreadRead } from "../src/domain.ts";
+import { parseThreadList } from "../src/domain.ts";
 import {
   EVENTS_LIST_METHOD,
   EVENTS_POLL_METHOD,
   THREAD_LIST_TOOL,
-  THREAD_READ_TOOL,
   parseEventList,
   parsePollPage,
   pollParams,
   selectPollTypes,
   threadListArguments,
-  threadReadArguments,
   type PollRequest,
   type PollSelection,
 } from "../src/protocol.ts";
@@ -26,7 +24,7 @@ import {
   type ThreadWaitInput,
   type ThreadWaitResult,
 } from "../src/session.ts";
-import { requestThreadWait, type ToolResult } from "../src/tool-call.ts";
+import { requestThreadRead, requestThreadWait, type ToolResult } from "../src/tool-call.ts";
 
 export type RpcCall = {
   method: string;
@@ -112,21 +110,15 @@ export class JsonRpcEventsSession implements EventsSession {
 
   async readThread(input: { environmentId: string; threadId: string }): Promise<ThreadReadResult> {
     try {
-      const listed = (await this.rpc("tools/list", {})) as {
-        tools?: Array<{ name?: string; inputSchema?: unknown }>;
-      };
-      const tool = listed.tools?.find((item) => item.name === THREAD_READ_TOOL);
-      if (!tool) return { available: false };
-      const result = (await this.rpc("tools/call", {
-        name: THREAD_READ_TOOL,
-        arguments: threadReadArguments(tool.inputSchema, input),
-      })) as { structuredContent?: unknown; content?: Array<{ type?: string; text?: string }> };
-      const payload =
-        result.structuredContent ??
-        jsonOrUndefined(result.content?.find((block) => block.type === "text")?.text);
-      const view = parseThreadRead(payload);
-      if (!view) return { available: false };
-      return { available: true, view };
+      return await requestThreadRead(
+        {
+          listTools: async () =>
+            (await this.rpc("tools/list", {})) as { tools?: Array<{ name?: string; inputSchema?: unknown }> },
+          callTool: async (params) => (await this.rpc("tools/call", params)) as ToolResult,
+          mapError: (error) => (error instanceof Error ? error : new Error("json-rpc error")),
+        },
+        input,
+      );
     } catch (error) {
       if (error instanceof ReauthRequiredError) throw error;
       return { available: false };

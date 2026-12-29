@@ -16,10 +16,12 @@ import { threadReadArguments } from "../src/protocol.ts";
 import { emptyRegistration } from "../src/registration-state.ts";
 import { SdkEventsSession } from "../src/sdk-session.ts";
 import { ReauthRequiredError, TransientError } from "../src/session.ts";
+import { JsonRpcEventsSession, listenRpc } from "./json-rpc-session.ts";
 import {
   CHILD,
   ENV_ID,
   START,
+  answered,
   inputEvent,
   readPayload,
   run,
@@ -326,9 +328,9 @@ test("a registration for one run ignores another run's secret", async () => {
 test("t3_thread_read is asked for activity only when its schema has those inputs", async () => {
   const input = { environmentId: ENV_ID, threadId: THREAD };
   assert.deepEqual(threadReadArguments({ properties: { view: {} } }, input), { ...input, view: "activity" });
-  assert.deepEqual(threadReadArguments({ properties: { limit: {} } }, input), { ...input, limit: 50 });
+  assert.deepEqual(threadReadArguments({ properties: { limit: {} } }, input), { ...input, limit: 100 });
   for (const [inputSchema, expected] of [
-    [{ type: "object", properties: { threadId: {}, view: {}, limit: {} } }, { ...input, view: "activity", limit: 50 }],
+    [{ type: "object", properties: { threadId: {}, view: {}, limit: {} } }, { ...input, view: "activity", limit: 100 }],
     [{ type: "object", properties: { threadId: {} } }, input],
     [undefined, input],
   ] as const) {
@@ -347,6 +349,258 @@ test("t3_thread_read is asked for activity only when its schema has those inputs
       assert.equal(read.available && read.view.pendingRequests[0]?.title, SECRET.title);
       assert.deepEqual(calls, [{ name: "t3_thread_read", arguments: expected }]);
     }
+  }
+});
+
+const RUN2 = run(2, THREAD);
+const SECOND = { ...SECRET, runId: RUN2 };
+/** Run 1 ended, and run 2 waits on a secret card. */
+const secondAsks = (extra: Record<string, unknown> = {}) => reading([SECOND], ["completed", "running"], extra);
+const UNSUPPORTED = { result: { available: false, reason: "unsupported" } };
+const NETWORK = { result: { available: false, reason: "error", transient: true, message: "network" } };
+const SETTLED = ["thread.run_settled", null];
+
+test("an active read does not repeat a question that its event already sent", async () => {
+  await withBridge(async (bridge) => {
+    bridge.register(THREAD, { lastKnownStatus: "running" });
+    const open = { status: "waiting", pendingRequestCount: 1, waitingForInput: true };
+    bridge.t3.read = reading([], ["running"], open);
+    const asked = inputEvent("q1", { kind: "approval" }, THREAD);
+    const posts = await bridge.cycle([{ type: "thread.needs_input", events: [asked] }], 3);
+    assert.deepEqual(posts.map((post) => [post.kind, post.requestId]), [["approval", "q1"]]);
+    assert.equal(status(bridge), "needs_input");
+    bridge.t3.read = reading([SECRET], ["running"], open);
+    assert.deepEqual(ids(await bridge.cycle()), ASKED);
+    bridge.t3.read = reading([], ["running"], open);
+    await bridge.cycle();
+    assert.equal(status(bridge), "needs_input", "the approval is still open");
+    bridge.t3.read = reading([]);
+    await bridge.cycle();
+    assert.equal(status(bridge), "running");
+  }, EVERY_CYCLE);
+});
+
+test("a held registration for one run ignores another run's secret", async () => {
+  for (const [runId, expected] of [
+    [RUN1, []],
+    [RUN2, ASKED],
+    [null, ASKED],
+  ] as const) {
+    for (const timedOut of [true, false]) {
+      await withBridge(async (bridge) => {
+        bridge.register(THREAD, { runId, lastKnownStatus: "running" });
+        bridge.t3.read = secondAsks();
+        bridge.t3.wait = { ...answered(1), threadId: THREAD, runId: RUN1, resultRun: undefined, timedOut };
+        const trigger = runId === null || runId === RUN1 ? 1 : 2;
+        assert.deepEqual(ids(await bridge.settle(settledEvent(trigger, {}, THREAD), 3)), expected);
+        assert.equal(bridge.held().length, 1);
+      });
+    }
+  }
+});
+
+test("a question that ends the wait does not hide a secret card beside it", async () => {
+  await withBridge(async (bridge) => {
+    bridge.register(THREAD, { lastKnownStatus: "running" });
+    const question = { pendingQuestionRequestIds: ["q1"] };
+    bridge.t3.wait = { threadId: THREAD, runId: RUN2, status: "running", timedOut: false, ...question };
+    bridge.t3.read = new TransientError("network");
+    const first = await bridge.settle(settledEvent(1, {}, THREAD));
+    assert.deepEqual(ids(first), [["thread.needs_input", "q1"]], "a failed read keeps the question");
+    bridge.t3.read = secondAsks({ ...question, pendingRequestCount: 1 });
+    const posts = await bridge.cycle([], 3);
+    assert.deepEqual(posts.map((post) => [post.kind, post.requestId, post.requestTitle, post.runId]), [
+      ["secret_request", SECRET.itemId, SECRET.title, RUN2],
+    ]);
+    assert.equal(bridge.held().length, 1);
+  });
+});
+
+test("a server without t3_thread_wait sends both the settle and a newer run's secret", async () => {
+  for (const autoUnregister of [false, true]) {
+    await withBridge(async (bridge) => {
+      bridge.register(THREAD, { lastKnownStatus: "running" });
+      bridge.t3.wait = UNSUPPORTED;
+      bridge.t3.read = secondAsks();
+      const posts = await bridge.settle(settledEvent(1, {}, THREAD));
+      assert.deepEqual(ids(posts).sort(), [...ASKED, SETTLED].sort());
+      assert.deepEqual(bridge.held(), []);
+      assert.equal(status(bridge), "needs_input");
+      assert.deepEqual(await bridge.cycle([], 8), []);
+      bridge.t3.read = reading([{ ...SECOND, status: "completed" }], ["completed", "running"]);
+      await bridge.cycle([], 7);
+      assert.equal(status(bridge), "running");
+    }, { autoUnregister });
+  }
+});
+
+test("an open secret keeps the hold through failed waits, without counting them", async () => {
+  await withBridge(async (bridge) => {
+    bridge.register(THREAD, { lastKnownStatus: "running" });
+    bridge.t3.wait = NETWORK;
+    bridge.t3.read = secondAsks();
+    assert.deepEqual(ids(await bridge.settle(settledEvent(1, {}, THREAD), 5)), ASKED);
+    assert.equal(bridge.held()[0]?.probeFailures, 0);
+  });
+});
+
+test("a secret that a registration cannot send does not change its fallback", async () => {
+  const excluded = { whitelist: { environmentIds: [], threadIds: [], runIds: [RUN1] } };
+  for (const [runId, config] of [
+    [RUN1, {}],
+    [null, excluded],
+  ] as const) {
+    for (const [wait, cycles] of [
+      [UNSUPPORTED, 1],
+      [NETWORK, 3],
+    ] as const) {
+      await withBridge(async (bridge) => {
+        bridge.register(THREAD, { runId, lastKnownStatus: "running" });
+        bridge.t3.wait = wait;
+        bridge.t3.read = secondAsks();
+        assert.deepEqual(ids(await bridge.settle(settledEvent(1, {}, THREAD), cycles)), [SETTLED]);
+        assert.deepEqual(bridge.store.listRegistrations(), []);
+      }, { ...config, autoUnregister: true });
+    }
+  }
+});
+
+const PAGED = { properties: { view: {}, limit: {}, beforePosition: {} } };
+const tool = (position: number, runId: string | null = RUN2) => ({
+  type: "dynamic_tool",
+  status: "completed",
+  itemId: `tool-${position}`,
+  position,
+  runId,
+});
+
+/** Read a thread whose oldest item is a secret card, and return its requests with the pages asked for. */
+async function readPaged(options: {
+  count: number;
+  item?: (position: number) => unknown;
+  inputSchema?: unknown;
+  statuses?: string[];
+  older?: (before: number) => unknown;
+  session?: typeof SdkEventsSession | typeof SdkBridgeSession | "json-rpc";
+}) {
+  const { count, item = tool, inputSchema = PAGED, statuses = ["completed", "running"], session = SdkEventsSession } = options;
+  const items = [{ ...SECOND, position: 0 }, ...Array.from({ length: count }, (_, index) => item(index + 1))];
+  const pages: unknown[] = [];
+  const answer = (args: Record<string, unknown> = {}) => {
+    const before = args.beforePosition as number | undefined;
+    pages.push(before);
+    if (before !== undefined && options.older) return options.older(before);
+    const end = before ?? items.length;
+    const start = Math.max(0, end - 100);
+    return { ...reading(items.slice(start, end), statuses), hasMore: start > 0, earlierPosition: start };
+  };
+  const tools = [{ name: "t3_thread_read", inputSchema }];
+  const input = { environmentId: ENV_ID, threadId: THREAD };
+  const finish = (read: Awaited<ReturnType<SdkEventsSession["readThread"]>>) => ({
+    pages,
+    available: read.available,
+    found: read.available ? read.view.pendingRequests.map((request) => [request.requestId, request.title]) : [],
+  });
+  if (session === "json-rpc") {
+    const server = await listenRpc(({ method, params }) =>
+      method === "tools/list"
+        ? { result: { tools } }
+        : { result: { structuredContent: answer(params.arguments as Record<string, unknown>) } },
+    );
+    try {
+      return finish(await new JsonRpcEventsSession(server.url).readThread(input));
+    } finally {
+      await server.close();
+    }
+  }
+  const client = {
+    request: async () => ({}),
+    listTools: async () => ({ tools }),
+    callTool: async (params: { arguments?: Record<string, unknown> }) => ({ structuredContent: answer(params.arguments) }),
+    close: async () => undefined,
+  };
+  return finish(await new session(client).readThread(input));
+}
+
+test("a secret behind newer activity of the active run is found on an older page", async () => {
+  const found = [[SECRET.itemId, SECRET.title]];
+  for (const session of [SdkEventsSession, SdkBridgeSession, "json-rpc"] as const) {
+    assert.deepEqual(await readPaged({ count: 250, session }), { pages: [undefined, 151, 51], available: true, found });
+  }
+  const anonymous = await readPaged({ count: 150, item: (position) => tool(position, null) });
+  assert.deepEqual(anonymous.found, found, "an item without a run does not end the search");
+  const raw = await readPaged({ count: 150, item: (position) => tool(position, decodeURIComponent(RUN2)) });
+  assert.deepEqual(raw.found, found);
+});
+
+test("older pages are read only while they can hold the active run's items", async () => {
+  const pagesOf = async (options: Parameters<typeof readPaged>[0]) => (await readPaged(options)).pages;
+  assert.deepEqual(await pagesOf({ count: 99 }), [undefined], "one page holds everything");
+  assert.deepEqual(await pagesOf({ count: 150, statuses: ["completed", "completed"] }), [undefined], "no active run");
+  assert.deepEqual(await pagesOf({ count: 150, inputSchema: { properties: { limit: {} } } }), [undefined]);
+  const earlier = (position: number) => tool(position, position <= 60 ? RUN1 : RUN2);
+  assert.deepEqual(await pagesOf({ count: 150, item: earlier }), [undefined], "the page reaches run 1");
+  assert.equal((await pagesOf({ count: 900 })).length, 5);
+  for (const earlierPosition of [51, 80, 0, -1, 1.5, "9", null]) {
+    const stuck = () => ({ ...reading([tool(1)], ["completed", "running"]), hasMore: true, earlierPosition });
+    assert.deepEqual(await pagesOf({ count: 150, older: stuck }), [undefined, 51], String(earlierPosition));
+  }
+});
+
+test("a failed older page keeps the first one, except when T3 wants a new sign-in", async () => {
+  const failing = (error: Error) => () => {
+    throw error;
+  };
+  for (const session of [SdkEventsSession, SdkBridgeSession]) {
+    for (const error of [new TransientError("network"), new Error("internal")]) {
+      const read = await readPaged({ count: 150, session, older: failing(error) });
+      assert.deepEqual(read, { pages: [undefined, 51], available: true, found: [] });
+    }
+    const denied = readPaged({ count: 150, session, older: failing(new ReauthRequiredError(401)) });
+    await assert.rejects(denied, ReauthRequiredError);
+  }
+});
+
+const ENDED = { lastKnownStatus: "turn_ended", settledRunId: RUN1, lastOutcome: "completed", prWatchEnded: true } as const;
+
+test("without auto-enroll, an ended thread is read every 30 seconds for its next turn", async () => {
+  await withBridge(async (bridge) => {
+    bridge.register(THREAD, ENDED);
+    bridge.t3.read = reading([], ["completed"]);
+    assert.deepEqual(await bridge.cycle([], 10), []);
+    assert.equal(bridge.t3.reads.length, 0, "27 seconds passed");
+    assert.deepEqual(await bridge.cycle([], 21), []);
+    assert.equal(bridge.t3.reads.length, 2, "60 seconds passed");
+    assert.equal(status(bridge), "turn_ended");
+
+    bridge.t3.read = reading([], ["completed", "running"]);
+    assert.deepEqual(await bridge.cycle([], 11), []);
+    const row = bridge.store.listRegistrations()[0];
+    assert.deepEqual([row?.lastKnownStatus, row?.lastOutcome, row?.prWatchEnded], ["running", null, false]);
+    bridge.t3.read = secondAsks();
+    assert.deepEqual(ids(await bridge.cycle([], 6)), ASKED, "a running thread is read every 15 seconds");
+  });
+  await withBridge(async (bridge) => {
+    bridge.register(THREAD, ENDED);
+    bridge.t3.read = secondAsks();
+    assert.deepEqual(ids(await bridge.cycle([], 11)), ASKED);
+    assert.equal(status(bridge), "needs_input");
+    assert.equal(bridge.store.listRegistrations()[0]?.prWatchEnded, false);
+  });
+});
+
+test("an ended thread is not read when auto-enroll follows it or it is registered for one run", async () => {
+  const enrollment = { projectIds: [], titlePrefixes: [], environmentIds: [ENV_ID] };
+  for (const [extra, config] of [
+    [{}, { enrollment }],
+    [{ runId: RUN1 }, {}],
+  ] as const) {
+    await withBridge(async (bridge) => {
+      bridge.register(THREAD, { ...ENDED, ...extra });
+      bridge.t3.read = secondAsks();
+      assert.deepEqual(await bridge.cycle([], 3), []);
+      assert.equal(bridge.t3.reads.length, 0);
+    }, { ...EVERY_CYCLE, ...config });
   }
 });
 

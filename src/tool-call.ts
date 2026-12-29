@@ -1,5 +1,12 @@
-import { THREAD_WAIT_TOOL } from "./protocol.ts";
-import { ReauthRequiredError, TransientError, type ThreadWaitInput, type ThreadWaitResult } from "./session.ts";
+import { earlierItemsPosition, parseThreadRead, withSecretRequests } from "./domain.ts";
+import { THREAD_READ_TOOL, THREAD_WAIT_TOOL, schemaHasInput, threadReadArguments } from "./protocol.ts";
+import {
+  ReauthRequiredError,
+  TransientError,
+  type ThreadReadResult,
+  type ThreadWaitInput,
+  type ThreadWaitResult,
+} from "./session.ts";
 import { parseThreadWait } from "./workstream.ts";
 
 export type ToolResult = {
@@ -29,6 +36,60 @@ const UNSUPPORTED =
 function isUnsupported(raw: unknown, mapped: Error): boolean {
   const code = raw !== null && typeof raw === "object" && "code" in raw ? raw.code : undefined;
   return code === -32601 || UNSUPPORTED.test(mapped.message);
+}
+
+const MAX_THREAD_READ_EXTRA_PAGES = 4;
+
+/**
+ * Read a thread. While a run is active, also read older pages of its items,
+ * because a secret card can wait behind more activity than one page holds. A
+ * first page that fails throws the error as it came. An older page that fails
+ * ends the search and keeps what was read, unless T3 wants a new sign-in.
+ */
+export async function requestThreadRead(
+  rpc: {
+    listTools(): Promise<{ tools?: Array<{ name?: string; inputSchema?: unknown }> }>;
+    callTool(params: { name: string; arguments: Record<string, unknown> }): Promise<ToolResult>;
+    mapError(error: unknown): Error;
+  },
+  input: { environmentId: string; threadId: string },
+): Promise<ThreadReadResult> {
+  const listed = await rpc.listTools();
+  const tool = listed.tools?.find((item) => item.name === THREAD_READ_TOOL);
+  if (!tool) return { available: false };
+  const readPage = async (beforePosition?: number) =>
+    toolPayload(
+      await rpc.callTool({
+        name: THREAD_READ_TOOL,
+        arguments: threadReadArguments(tool.inputSchema, { ...input, beforePosition }),
+      }),
+    );
+  let payload = await readPage();
+  const view = parseThreadRead(payload);
+  if (!view) return { available: false };
+  const { activeRunId } = view;
+  if (activeRunId === null || !schemaHasInput(tool.inputSchema, "beforePosition")) return { available: true, view };
+
+  let { pendingRequests } = view;
+  let previous = Number.POSITIVE_INFINITY;
+  for (let page = 0; page < MAX_THREAD_READ_EXTRA_PAGES; page += 1) {
+    const position = earlierItemsPosition(payload, activeRunId);
+    if (position === null || position >= previous) break;
+    previous = position;
+    try {
+      payload = await readPage(position);
+    } catch (error) {
+      const mapped = rpc.mapError(error);
+      if (mapped instanceof ReauthRequiredError) throw mapped;
+      break;
+    }
+    const older = parseThreadRead(payload)?.pendingRequests ?? [];
+    pendingRequests = withSecretRequests(
+      pendingRequests,
+      older.filter((request) => request.kind === "secret_request"),
+    );
+  }
+  return { available: true, view: { ...view, pendingRequests } };
 }
 
 /** Ask T3 whether a thread and its delegated work settled. Only a re-authorization failure throws. */

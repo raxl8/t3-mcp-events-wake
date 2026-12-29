@@ -55,21 +55,23 @@ T3 also gives a thread the status `waiting` when it waits only on delegated work
 
 - It polls `thread.needs_input` with `includeSubagentChildren` and without `threadIds`, and keeps only questions whose parent is registered and allowed.
 - It reads the thread with `t3_thread_read` when the wait times out, and reports any pending request there.
-- It reports `pendingQuestionRequestIds` from `t3_thread_wait` when the server provides them.
+- It reports `pendingQuestionRequestIds` from `t3_thread_wait` when the server provides them, and then reads the thread for a secret request that is open beside them.
 
 When no thread is held, the poll names the registered threads and the server does not return child questions, unless `INCLUDE_SUBAGENT_CHILDREN` is true and the child is registered.
 
 The latest held turn is sent without proof, and the log says `workstream fallback` with the reason, when the server has no `t3_thread_wait`, the call returns an error, the wait ends without a `resultRun`, or `WORKSTREAM_MAX_PROBE_FAILURES` checks in a row fail. An answer without a boolean `timedOut`, for another thread, or with a `resultRun` of another thread is a failed check.
 
-Delegated work that `t3_thread_read` still shows comes before all of these. When `t3_thread_wait` gives no usable answer, the process reads the thread, and while that work is open the turn stays held and no failure is counted. If that read fails too, the check counts as failed.
+Delegated work that `t3_thread_read` still shows comes before all of these. When `t3_thread_wait` gives no usable answer, the process reads the thread, and while that work is open the turn stays held and no failure is counted. A question that the read shows also keeps the turn held, unless the server has no `t3_thread_wait` or the call returned an error that a retry cannot fix. In those cases the question and the held turn are both sent, and the thread stays registered. If that read fails too, the check counts as failed.
 
 `thread.needs_input` carries `requestId` and `kind` of `user_input`, `approval`, or `secret_request`. `user_input` becomes `user_question`. `approval` becomes `approval_reminder`. `secret_request` stays `secret_request`. The client does not approve anything or answer a secret request. Activity becomes `needs_input`.
 
 ### Secret requests
 
-T3 shows a pending secret card only as an activity item in `t3_thread_read`. It sends no event for it and does not count it in `pendingRequestCount`. The bridge asks for the `activity` view with the 50 newest items when the tool's input schema has `view` and `limit`. An item whose `type` is `secret_request` and whose `status` is `waiting` is pending input. Item text is never read. The wake has `source` `snapshot`, the item id as `requestId`, and the card's label as `requestTitle`. Each request wakes once.
+T3 shows a pending secret card only as an activity item in `t3_thread_read`. It sends no event for it and does not count it in `pendingRequestCount`. The bridge asks for the `activity` view with the 100 newest items when the tool's input schema has `view` and `limit`. While a run is active and its items start before that page, the bridge also reads up to 4 older pages when the schema has `beforePosition`. An item whose `type` is `secret_request` and whose `status` is `waiting` is pending input. Item text is never read. The wake has `source` `snapshot`, the item id as `requestId`, and the card's label as `requestTitle`. Each request wakes once.
 
-The Node process reads each registered thread whose activity is `running` or `needs_input` at most every 15 seconds, and shortens its wait between polls to match. A held thread is read by its own recheck instead. These reads never send `thread.run_settled`. When the request closes and the run goes on, activity returns to `running`. A thread in `turn_ended` is not read. Auto-enroll sets it back to `running` when `t3_thread_list` shows it running or on a newer run.
+The Node process reads each registered thread whose activity is `running` or `needs_input` at most every 15 seconds, and shortens its wait between polls to match. A held thread is read by its own recheck instead. These reads never send `thread.run_settled`. When the request closes and the run goes on, activity returns to `running`. They report only secret requests, because events and gap snapshots carry every other question.
+
+Auto-enroll sets a thread in `turn_ended` back to `running` when `t3_thread_list` shows it running or on a newer run. Without enrollment rules, the process reads a thread in `turn_ended` at most every 30 seconds instead, unless it is registered for one run. That read sends any open secret request, and sets the thread back to `running` when a newer run started. It does not shorten the wait between polls.
 
 The Worker has no such periodic read. It finds a secret request only when it takes a snapshot, which is after registration, after a gap, or while it waits for delegated work to end.
 
