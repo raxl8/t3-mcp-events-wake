@@ -740,6 +740,8 @@ export type ThreadReadView = {
   /** The payload had a field that says whether input is pending, so status alone does not decide it. */
   hasExplicitPendingRequestInfo?: boolean;
   runErrors?: ThreadRunErrorView[];
+  /** The thread has activity items before the page this view came from. */
+  hasEarlierItems?: boolean;
 } & ThreadLineage;
 
 function parseQuestionIds(...values: readonly unknown[]): string[] {
@@ -788,15 +790,17 @@ export function withSecretRequests(
   return merged;
 }
 
-/**
- * Where the page of items before this one ends. Null when there is no such
- * page, or when this page already reaches back past the start of `runId`.
- */
-export function earlierItemsPosition(raw: unknown, runId: string): number | null {
-  const record = asRecord(raw);
-  if (record?.hasMore !== true) return null;
+/** T3 sets `earlierPosition` when older items exist. Its `hasMore` is about newer ones. */
+function earlierPosition(record: Record<string, unknown>): number | null {
   const position = record.earlierPosition;
-  if (typeof position !== "number" || !Number.isInteger(position) || position <= 0) return null;
+  return typeof position === "number" && Number.isInteger(position) && position > 0 ? position : null;
+}
+
+/** Where the page before this one ends, and the run of this page's oldest item. Null when either is missing. */
+function earlierPage(raw: unknown): { position: number; oldestRunId: string | null } | null {
+  const record = asRecord(raw);
+  const position = record ? earlierPosition(record) : null;
+  if (!record || position === null) return null;
   const items = activityItems(record, asRecord(record.thread) ?? record)
     .map(asRecord)
     .filter((item) => item !== undefined);
@@ -805,8 +809,36 @@ export function earlierItemsPosition(raw: unknown, runId: string): number | null
   const positionOf = (item: Record<string, unknown>) =>
     typeof item.position === "number" ? item.position : Number.POSITIVE_INFINITY;
   const oldest = rest.reduce((left, right) => (positionOf(right) < positionOf(left) ? right : left), first);
-  const oldestRunId = asString(oldest.runId);
-  return oldestRunId === null || sameRunId(oldestRunId, runId) ? position : null;
+  return { position, oldestRunId: asString(oldest.runId) };
+}
+
+/**
+ * Where the page of items before this one ends. Null when there is no such
+ * page, or when this page already reaches back past the start of `runId`.
+ */
+export function earlierItemsPosition(raw: unknown, runId: string): number | null {
+  const page = earlierPage(raw);
+  if (!page) return null;
+  return page.oldestRunId === null || sameRunId(page.oldestRunId, runId) ? page.position : null;
+}
+
+/**
+ * Where the page of items before this one ends, while that page can hold items
+ * of `missingRunIds`. A run without an ordinal in this thread could be anywhere.
+ */
+export function earlierPositionForRuns(
+  raw: unknown,
+  threadId: string,
+  missingRunIds: readonly string[],
+): number | null {
+  const page = missingRunIds.length > 0 ? earlierPage(raw) : null;
+  if (!page) return null;
+  const oldest = page.oldestRunId === null ? null : parseRunOrdinalForThread(threadId, page.oldestRunId);
+  const reachable = missingRunIds.some((runId) => {
+    const ordinal = parseRunOrdinalForThread(threadId, runId);
+    return oldest === null || ordinal === null || oldest >= ordinal;
+  });
+  return reachable ? page.position : null;
 }
 
 /**
@@ -887,6 +919,16 @@ export function errorForRun(view: ThreadReadView, runId: string): string | undef
   return own.runErrors?.[0]?.message ?? own.recentRuns[0]?.error;
 }
 
+/** The failed runs whose reason can be on a page before the one this view came from. */
+export function runsMissingErrors(view: ThreadReadView, runIds: readonly string[]): string[] {
+  return view.hasEarlierItems === true ? runIds.filter((runId) => errorForRun(view, runId) === undefined) : [];
+}
+
+/** The view with the run errors that a longer read of the same thread found. Everything else stays as it was read. */
+export function withErrorsFrom(view: ThreadReadView, longer: ThreadReadView): ThreadReadView {
+  return { ...view, runErrors: withRunErrors(view.runErrors ?? [], longer.runErrors ?? []) };
+}
+
 export function parseThreadRead(raw: unknown): ThreadReadView | undefined {
   const record = asRecord(raw);
   if (!record) return undefined;
@@ -944,6 +986,7 @@ export function parseThreadRead(raw: unknown): ThreadReadView | undefined {
     waitingForInput,
     hasExplicitPendingRequestInfo,
     ...(runErrors.length > 0 ? { runErrors } : {}),
+    ...(earlierPosition(record) !== null ? { hasEarlierItems: true } : {}),
     ...readLineage(thread, record),
   };
 }

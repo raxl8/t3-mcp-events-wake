@@ -29,6 +29,13 @@ export type ThreadReadResult =
   | { available: false }
   | { available: true; view: ThreadReadView };
 
+export type ThreadReadInput = {
+  environmentId: string;
+  threadId: string;
+  /** Failed runs whose reason is wanted, so older pages are read until each one is found. */
+  errorRunIds?: readonly string[];
+};
+
 export type ThreadListResult =
   | { available: false }
   | { available: true; threads: ThreadListItem[] };
@@ -47,7 +54,7 @@ export type ThreadWaitResult =
 export type EventsSession = {
   assertReady(): Promise<PollSelection>;
   poll(request: PollRequest): Promise<PollPage>;
-  readThread(input: { environmentId: string; threadId: string }): Promise<ThreadReadResult>;
+  readThread(input: ThreadReadInput): Promise<ThreadReadResult>;
   waitThread(input: ThreadWaitInput): Promise<ThreadWaitResult>;
   listThreads(input: { environmentId: string; projectIds: readonly string[] }): Promise<ThreadListResult>;
   close(): Promise<void>;

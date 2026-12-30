@@ -40,7 +40,9 @@ import {
   verifySignedLinkToken,
   verifyStandardWebhook,
 } from "../src/standard-webhooks.ts";
+import { requestThreadRead } from "../src/tool-call.ts";
 import type { FetchLike } from "../src/webhook.ts";
+import { PAGED_READ_TOOL, livePage } from "./settle-harness.ts";
 
 const ENV = "00000000-0000-4000-8000-000000000001";
 const THREAD = "00000000-0000-4000-8000-000000000002";
@@ -1195,10 +1197,10 @@ const DELEGATOR = "mcp:launch:delegator";
 const delegatorRun = (ordinal: number) => `run:thread:${encodeURIComponent(DELEGATOR)}:ordinal:${ordinal}`;
 const DELEGATED_TASK = { taskId: "node:delegated-task:1", runId: delegatorRun(1), kind: "subagent" };
 
-function delegatorRead(statuses: string[], extra: Record<string, unknown> = {}): FakeSession["readResult"] {
+function delegatorPayload(statuses: string[], extra: Record<string, unknown> = {}) {
   const latest = delegatorRun(statuses.length);
   const running = statuses.at(-1) === "running";
-  const view = parseThreadRead({
+  return {
     thread: {
       threadId: DELEGATOR,
       status: running ? "running" : "idle",
@@ -1209,7 +1211,11 @@ function delegatorRead(statuses: string[], extra: Record<string, unknown> = {}):
       ...extra,
     },
     recentRuns: statuses.map((status, index) => ({ runId: delegatorRun(index + 1), status, completedAt: WHEN })),
-  });
+  };
+}
+
+function delegatorRead(statuses: string[], extra: Record<string, unknown> = {}): FakeSession["readResult"] {
+  const view = parseThreadRead(delegatorPayload(statuses, extra));
   assert.ok(view);
   return { available: true, view };
 }
@@ -1340,6 +1346,74 @@ test("a live failed run on a Worker has its reason and the current title", async
       const [row] = bridge.runtime.store.listRegistrations();
       assert.deepEqual([row?.title, row?.settledRunId], [expected[1], delegatorRun(1)], label);
     }
+  }
+});
+
+/** Answer reads from a paged thread like a live T3. Returns the pages of each read. `fail` replaces the second read. */
+function pageReads(session: FakeSession, statuses: string[], items: unknown[], fail?: Error) {
+  const reads: Array<Array<number | undefined>> = [];
+  session.readThread = (input) => {
+    const pages: Array<number | undefined> = [];
+    reads.push(pages);
+    if (fail && reads.length === 2) return Promise.reject(fail);
+    return requestThreadRead(
+      {
+        listTools: async () => ({ tools: [PAGED_READ_TOOL] }),
+        callTool: async ({ arguments: args }) => {
+          const before = args.beforePosition as number | undefined;
+          pages.push(before);
+          return { structuredContent: { ...delegatorPayload(statuses), ...livePage(items, 10, before) } };
+        },
+        mapError: (error) => error as Error,
+      },
+      input,
+    );
+  };
+  return reads;
+}
+
+const delegatorItems = (runs: Array<[ordinal: number, count: number]>) =>
+  runs.flatMap(([ordinal, count]) =>
+    Array.from({ length: count }, () => ({ type: "dynamic_tool", runId: delegatorRun(ordinal) })),
+  );
+const overloaded = (ordinal: number) => ({ type: "error", runId: delegatorRun(ordinal), text: "Overloaded" });
+
+test("a live failed run on a Worker finds its reason behind newer runs", async () => {
+  const items = [...delegatorItems([[1, 40]]), overloaded(2), ...delegatorItems([[3, 12], [4, 12]])];
+  for (const mode of ["webhook", "poll"] as const) {
+    for (const last of ["completed", "running"]) {
+      const bridge = await delegatorWorker(mode);
+      bridge.session.readResult = delegatorRead(["running"]);
+      await bridge.sync();
+      const reads = pageReads(bridge.session, ["completed", "failed", "completed", last], items);
+      await bridge.send("thread.run_settled", { runId: delegatorRun(2), outcome: "failed" });
+      const label = `${mode}, ${last}`;
+      assert.deepEqual(bridge.bodies().map((body) => [body.runId, body.error]), [[delegatorRun(2), "Overloaded"]], label);
+      assert.deepEqual(reads, [[undefined, 55, 45]], label);
+    }
+  }
+});
+
+test("a Worker snapshot reads older pages for a reason that its first page lacks", async () => {
+  const long = [overloaded(1), ...delegatorItems([[1, 24]])];
+  for (const mode of ["webhook", "poll"] as const) {
+    for (const [name, items, fail, error, reads] of [
+      ["older page", long, undefined, "Overloaded", [[undefined], [undefined, 15, 5]]],
+      ["one page", delegatorItems([[1, 5]]), undefined, undefined, [[undefined]]],
+      ["the second read fails", long, new TransientError("network"), undefined, [[undefined], []]],
+    ] as const) {
+      const bridge = await delegatorWorker(mode);
+      const found = pageReads(bridge.session, ["failed"], [...items], fail);
+      await bridge.sync(true);
+      const label = `${mode}, ${name}`;
+      assert.deepEqual(bridge.bodies().map((body) => [body.outcome, body.error]), [["failed", error]], label);
+      assert.deepEqual(found, reads, label);
+    }
+    const bridge = await delegatorWorker(mode);
+    pageReads(bridge.session, ["failed"], long, new ReauthRequiredError(401));
+    await bridge.sync(true);
+    assert.equal(bridge.runtime.store.authView().status, "reauth_required", mode);
+    assert.equal(bridge.runtime.store.hasInboxDedupKey(settledDedupKey(DELEGATOR, delegatorRun(1))), false, mode);
   }
 });
 

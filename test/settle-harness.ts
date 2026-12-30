@@ -7,9 +7,9 @@ import { parseThreadList, parseThreadRead, type PollEvent, type PollEventType } 
 import { runCycles } from "../src/loop.ts";
 import type { PollArguments, PollSelection } from "../src/protocol.ts";
 import { createLogger } from "../src/redact.ts";
-import { TransientError, type EventsSession, type ThreadWaitInput, type ThreadWaitResult } from "../src/session.ts";
+import { TransientError, type EventsSession, type ThreadReadInput, type ThreadWaitInput, type ThreadWaitResult } from "../src/session.ts";
 import { Store, emptyRegistration } from "../src/store.ts";
-import { requestThreadWait } from "../src/tool-call.ts";
+import { requestThreadRead, requestThreadWait } from "../src/tool-call.ts";
 
 export const ENV_ID = "00000000-0000-4000-8000-000000000001";
 export const PROJECT_ID = "00000000-0000-4000-8000-000000000004";
@@ -53,6 +53,21 @@ export function readPayload(statuses: string[], extra: Record<string, unknown> =
     })),
   };
 }
+
+/** One page of a thread's items as T3 returns it. `hasMore` is about newer items, `earlierPosition` about older ones. */
+export function livePage(items: readonly unknown[], size: number, before = items.length) {
+  const start = Math.max(0, before - size);
+  return {
+    items: items.slice(start, before),
+    hasMore: before < items.length,
+    ...(start > 0 ? { earlierPosition: start } : {}),
+  };
+}
+
+export const PAGED_READ_TOOL = {
+  name: "t3_thread_read",
+  inputSchema: { properties: { view: {}, limit: {}, beforePosition: {} } },
+};
 
 export const working = { threadId: PARENT, runId: run(2), status: "completed", timedOut: true };
 export const answered = (ordinal: number, status = "completed") => ({
@@ -106,6 +121,10 @@ export class FakeT3 implements EventsSession {
   /** A payload for `t3_thread_wait`, or a finished result such as an error. */
   wait: unknown = { result: { available: false, reason: "unsupported" } satisfies ThreadWaitResult };
   read: unknown = undefined;
+  /** Every item of the thread. When set, reads page through it and take only the header from `read`. */
+  history: { items: readonly unknown[]; size: number } | undefined;
+  /** The `beforePosition` of each page, one list for each read of `history`. */
+  readonly pagesRead: Array<Array<number | undefined>> = [];
   threads: unknown[] = [];
   nextPollMs: number | null = null;
   watch: PollSelection["watch"] = "polling";
@@ -153,10 +172,27 @@ export class FakeT3 implements EventsSession {
     );
   }
 
-  async readThread(input: { threadId: string }) {
+  async readThread(input: ThreadReadInput) {
     this.reads.push(input.threadId);
     this.onRead(input.threadId);
     if (this.read instanceof Error) throw this.read;
+    const { history } = this;
+    if (history) {
+      const pages: Array<number | undefined> = [];
+      this.pagesRead.push(pages);
+      return requestThreadRead(
+        {
+          listTools: async () => ({ tools: [PAGED_READ_TOOL] }),
+          callTool: async ({ arguments: args }) => {
+            const before = args.beforePosition as number | undefined;
+            pages.push(before);
+            return { structuredContent: { ...(this.read as object), ...livePage(history.items, history.size, before) } };
+          },
+          mapError: (error) => error as Error,
+        },
+        input,
+      );
+    }
     const view = parseThreadRead(this.read);
     return view ? { available: true as const, view } : { available: false as const };
   }

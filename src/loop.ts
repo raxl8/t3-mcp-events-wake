@@ -66,6 +66,7 @@ import {
   retireIfDone,
   sameRegistration,
   targetFor,
+  withOlderErrors,
   type SettleContext,
 } from "./settle.ts";
 import {
@@ -604,9 +605,23 @@ async function checkActiveThreads(
     }
     if (input.signal?.aborted) return changed;
     if (!read.available) continue;
-    if (acceptActiveView(input, registration, read.view, watch)) changed = true;
+    const owed = owedFailures(input, registration, read.view)
+      .filter(({ body }) => !isStaleSnapshotSettle(config, body, clock.now()))
+      .map(({ body }) => body.runId);
+    const view = await withOlderErrors({ session, signal: input.signal }, registration, read.view, owed);
+    if (input.signal?.aborted) return changed;
+    if (acceptActiveView(input, registration, view, watch)) changed = true;
   }
   return changed;
+}
+
+/** The failed runs in a view that this registration may send and that no wake reported yet. */
+function owedFailures(input: LoopInput, registration: Registration, view: ThreadReadView): SettledWake[] {
+  const { config, store } = input;
+  if (!config.includeSubagentChildren && isChildThread({ ...view, threadId: registration.threadId })) return [];
+  return failedRunWakesFromSnapshot(registration, view, iso(input.clock)).filter(
+    (wake) => allows(config.whitelist, registration, wake.body.runId) && !store.hasInboxDedupKey(wake.dedupKey),
+  );
 }
 
 /**
@@ -628,9 +643,7 @@ function acceptActiveView(
     const current = store.listRegistrations().find((row) => sameRegistration(row, matched));
     if (!current) return false;
     let next = current.lastKnownStatus === "turn_ended" && startedNewRound(current, view) ? newRound(current) : current;
-    const failures = failedRunWakesFromSnapshot(next, view, now).filter(
-      (wake) => allows(config.whitelist, current, wake.body.runId) && !store.hasInboxDedupKey(wake.dedupKey),
-    );
+    const failures = owedFailures(input, next, view);
     for (const failed of failures) {
       const { runId } = failed.body;
       markNeedsAlexian(failed, runScopedView(view, runId));

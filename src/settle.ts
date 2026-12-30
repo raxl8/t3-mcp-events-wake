@@ -15,7 +15,9 @@ import {
   pickRun,
   requestIsForRegistration,
   runScopedView,
+  runsMissingErrors,
   settledDedupKey,
+  withErrorsFrom,
   type Outcome,
   type Registration,
   type SettledWake,
@@ -359,8 +361,8 @@ function queueInputs(
  */
 async function checkActiveThread(ctx: SettleContext, held: HeldWorkstream, options: CheckOptions): Promise<boolean> {
   const read = await readHeldThread(ctx, held);
+  const view = read?.available ? await withFailureReasons(ctx, held, read.view) : undefined;
   if (ctx.signal?.aborted) return false;
-  const view = read?.available ? read.view : undefined;
   const failed = view && unannouncedFailures(ctx, held, view)[0];
   if (failed) return deliverFailure(ctx, held, failed, view, options);
   keepActive(ctx, held, view);
@@ -368,13 +370,44 @@ async function checkActiveThread(ctx: SettleContext, held: HeldWorkstream, optio
 }
 
 /** Undefined when the read failed and a later one may succeed. */
-async function readHeldThread(ctx: SettleContext, key: ThreadKey): Promise<ThreadReadResult | undefined> {
+async function readHeldThread(
+  ctx: Pick<SettleContext, "session" | "signal">,
+  key: ThreadKey,
+  errorRunIds?: readonly string[],
+): Promise<ThreadReadResult | undefined> {
+  const { environmentId, threadId } = key;
   try {
-    return await ctx.session.readThread({ environmentId: key.environmentId, threadId: key.threadId });
+    return await ctx.session.readThread({ environmentId, threadId, ...(errorRunIds ? { errorRunIds } : {}) });
   } catch (error) {
     if (ctx.signal?.aborted || !(error instanceof TransientError)) throw error;
     return undefined;
   }
+}
+
+/**
+ * Add the reasons of failed runs that are on older pages than the view. A
+ * thread that fits on one page is not read again, and a read that fails
+ * leaves the view as it was.
+ */
+export async function withOlderErrors(
+  ctx: Pick<SettleContext, "session" | "signal">,
+  key: ThreadKey,
+  view: ThreadReadView,
+  runIds: readonly string[],
+): Promise<ThreadReadView> {
+  const missing = runsMissingErrors(view, runIds);
+  if (missing.length === 0 || ctx.signal?.aborted) return view;
+  const read = await readHeldThread(ctx, key, missing);
+  return read?.available ? withErrorsFrom(view, read.view) : view;
+}
+
+/** The view with the reason of every failed run in it that still needs a wake. */
+function withFailureReasons(ctx: SettleContext, held: HeldWorkstream, view: ThreadReadView): Promise<ThreadReadView> {
+  return withOlderErrors(ctx, held, view, runIdsOf(unannouncedFailures(ctx, held, view)));
+}
+
+function runIdsOf(wakes: readonly SettledWake[]): string[] {
+  return wakes.map((wake) => wake.body.runId);
 }
 
 /** The run a held registration follows. Undefined without a registration, null when the view does not list the run. */
@@ -528,7 +561,7 @@ export async function deliverLateFailure(
   matched: Registration,
   wake: SettledWake,
 ): Promise<boolean> {
-  const read = await readHeldThread(ctx, matched);
+  const read = await readHeldThread(ctx, matched, [wake.body.runId]);
   if (ctx.signal?.aborted) return false;
   return ctx.store.transaction(() => {
     const registration = currentRegistration(ctx.store, matched);
@@ -542,7 +575,7 @@ export async function deliverLateFailure(
 async function sendCoveredFailures(ctx: SettleContext, held: HeldWorkstream): Promise<void> {
   const owed = coveredFailures(held, held.triggerWake).filter((wake) => !ctx.store.hasInboxDedupKey(wake.dedupKey));
   if (owed.length === 0) return;
-  const read = await readHeldThread(ctx, held);
+  const read = await readHeldThread(ctx, held, runIdsOf(owed));
   // Without a read the reason is still missing. The next check tries again, and the end of the hold sends them anyway.
   if (!read || ctx.signal?.aborted) return;
   ctx.store.transaction(() => {
@@ -554,11 +587,13 @@ async function sendCoveredFailures(ctx: SettleContext, held: HeldWorkstream): Pr
 
 /** Deliver a held turn that failed. Only the reason and the current title are read, so nothing waits for delegated work. */
 async function concludeFailedTurn(ctx: SettleContext, held: HeldWorkstream, options: CheckOptions): Promise<boolean> {
+  const { environmentId, threadId } = held;
+  const errorRunIds = runIdsOf([held.triggerWake, ...coveredFailures(held, held.triggerWake)]);
   let read: ThreadReadResult;
   try {
     read = options.facts
-      ? { available: true, view: options.facts }
-      : await ctx.session.readThread({ environmentId: held.environmentId, threadId: held.threadId });
+      ? { available: true, view: await withOlderErrors(ctx, held, options.facts, errorRunIds) }
+      : await ctx.session.readThread({ environmentId, threadId, errorRunIds });
   } catch (error) {
     if (ctx.signal?.aborted || !(error instanceof TransientError)) throw error;
     return noteProbeFailure(ctx, held, error.message, options);
@@ -585,9 +620,10 @@ async function concludeWithoutWait(
   options: CheckOptions,
   final: boolean,
 ): Promise<boolean> {
-  const read: ThreadReadResult | undefined = options.facts
+  let read: ThreadReadResult | undefined = options.facts
     ? { available: true, view: options.facts }
     : await readHeldThread(ctx, held);
+  if (read?.available) read = { available: true, view: await withFailureReasons(ctx, held, read.view) };
   if (ctx.signal?.aborted) return false;
   const failed = read?.available ? unannouncedFailures(ctx, held, read.view)[0] : undefined;
   if (read?.available && failed) return deliverFailure(ctx, held, failed, read.view, options);
@@ -648,8 +684,8 @@ export async function evaluateHeldSettle(
   if (wait.pendingQuestionRequestIds.length > 0) {
     // The wait never names a secret card, so one that is open beside the question shows only in a read.
     const read = await readHeldThread(ctx, held);
+    const view = read?.available ? await withFailureReasons(ctx, held, read.view) : undefined;
     if (ctx.signal?.aborted) return false;
-    const view = read?.available ? read.view : undefined;
     const requestIds = [...new Set([...wait.pendingQuestionRequestIds, ...(view ? namedRequestIds(view) : [])])];
     queueInputs(ctx, held, requestIds, wait.runId ?? held.triggerRunId, view);
     if (held.lastReason !== "delegated question pending") {
@@ -677,7 +713,8 @@ export async function evaluateHeldSettle(
   if (ctx.signal?.aborted) return false;
   if (!read.available) return deliverFallback(ctx, held, "t3_thread_read is unavailable", options);
 
-  const view = read.view;
+  const view = await withFailureReasons(ctx, held, read.view);
+  if (ctx.signal?.aborted) return false;
   const lastKnownRunId = maxOwnedRunId(threadId, held.triggerRunId, held.lastSeenRunId);
   const verdict = evaluateWorkstreamProof({
     threadId,
