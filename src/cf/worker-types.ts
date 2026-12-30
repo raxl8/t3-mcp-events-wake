@@ -5,7 +5,7 @@ import type { enrollmentMatches } from "../policy.ts";
 import type { PollPage, wakesFromSnapshot } from "../domain.ts";
 import type { ListedEventType, PollArguments, PollSelection } from "../protocol.ts";
 import type { Logger } from "../redact.ts";
-import type { ThreadWaitInput, ThreadWaitResult } from "../session.ts";
+import type { ThreadReadInput, ThreadWaitInput, ThreadWaitResult } from "../session.ts";
 import type { FetchLike } from "../webhook.ts";
 import type { CfEnv, CfSqlStorage } from "./cf-types.ts";
 import type { CfConfig } from "./config.ts";
@@ -19,7 +19,7 @@ export type BridgeSession = {
     cursor: string | null;
     maxEvents?: number;
   }): Promise<PollPage>;
-  readThread(input: { environmentId: string; threadId: string }): Promise<
+  readThread(input: ThreadReadInput): Promise<
     { available: false } | { available: true; view: Parameters<typeof wakesFromSnapshot>[1] }
   >;
   waitThread?(input: ThreadWaitInput): Promise<ThreadWaitResult>;

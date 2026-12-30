@@ -34,6 +34,7 @@ import {
   isStaleCursorMessage,
   type EventsSession,
   type ThreadListResult,
+  type ThreadReadInput,
   type ThreadReadResult,
   type ThreadWaitInput,
   type ThreadWaitResult,
@@ -246,7 +247,7 @@ export class SdkEventsSession implements EventsSession {
     }
   }
 
-  async readThread(input: { environmentId: string; threadId: string }): Promise<ThreadReadResult> {
+  async readThread(input: ThreadReadInput): Promise<ThreadReadResult> {
     try {
       return await requestThreadRead(
         {

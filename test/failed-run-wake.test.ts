@@ -18,10 +18,12 @@ import { requestThreadRead } from "../src/tool-call.ts";
 import { evaluateWorkstreamProof, parseThreadWait } from "../src/workstream.ts";
 import {
   ENV_ID,
+  PAGED_READ_TOOL,
   PARENT,
   PROJECT_ID,
   START,
   answered,
+  livePage,
   readPayload,
   run,
   settledEvent,
@@ -582,7 +584,7 @@ test("only a failed run carries an error", () => {
 });
 
 test("an error on an older page is found while a newer run is active", async () => {
-  const active = { hasMore: true, earlierPosition: 20 };
+  const active = { hasMore: false, earlierPosition: 20 };
   const read = async (first: unknown[], older: unknown[]) => {
     const result = await requestThreadRead(
       {
@@ -603,6 +605,220 @@ test("an error on an older page is found while a newer run is active", async () 
   assert.equal(await read([], [errorItem(1)]), PROVIDER_ERROR);
   const newer = errorItem(1, { position: 21, text: "Newer." });
   assert.equal(await read([newer], [errorItem(1)]), "Provider error: Newer.");
+});
+
+/** Items of consecutive runs, oldest first. A run in `reasons` has its error at that index, by default as its last item. */
+function historyOf(counts: number[], reasons: Record<number, number | "last">) {
+  const items: Array<Record<string, unknown>> = [];
+  counts.forEach((count, index) => {
+    const ordinal = index + 1;
+    const at = reasons[ordinal] === "last" ? count - 1 : reasons[ordinal];
+    for (let item = 0; item < count; item += 1) {
+      items.push(item === at ? reason(ordinal) : { type: "dynamic_tool", runId: run(ordinal) });
+    }
+  });
+  return items.map((item, position): Record<string, unknown> => ({ ...item, position }));
+}
+
+/** Look up reasons in a paged thread. Returns them with the pages that were asked for. */
+async function lookUp(options: {
+  items: unknown[];
+  size: number;
+  statuses: string[];
+  errorRunIds?: string[];
+  older?: (before: number) => unknown;
+}) {
+  const { items, size, statuses, errorRunIds, older } = options;
+  const pages: Array<number | undefined> = [];
+  const result = await requestThreadRead(
+    {
+      listTools: async () => ({ tools: [PAGED_READ_TOOL] }),
+      callTool: async ({ arguments: args }) => {
+        const before = args.beforePosition as number | undefined;
+        pages.push(before);
+        const page = before !== undefined && older ? older(before) : livePage(items, size, before);
+        return { structuredContent: { ...reading(statuses), ...(page as object) } };
+      },
+      mapError: (error) => error as Error,
+    },
+    { environmentId: ENV_ID, threadId: PARENT, ...(errorRunIds ? { errorRunIds } : {}) },
+  );
+  assert.ok(result.available);
+  const { view } = result;
+  return { pages, reasons: (errorRunIds ?? []).map((runId) => errorForRun(view, runId)) };
+}
+
+test("a reason is found through the page fields that a live T3 returns", async () => {
+  // Run 1 failed at position 0, and run 4 is the newest. The first page starts at position 100.
+  const items = historyOf([1, 60, 60, 29], { 1: "last" });
+  for (const last of ["completed", "running"]) {
+    const found = await lookUp({ items, size: 50, statuses: ["failed", "completed", "completed", last], errorRunIds: [run(1)] });
+    assert.deepEqual(found, { pages: [undefined, 100, 50], reasons: ["reason 1"] }, last);
+  }
+  const { hasMore, earlierPosition } = livePage(items, 50);
+  assert.deepEqual([hasMore, earlierPosition], [false, 100]);
+  assert.deepEqual(Object.keys(livePage(items, 50, 50)), ["items", "hasMore"], "the head page has no earlierPosition");
+});
+
+test("a lookup stops at the last reason, or once a page is older than every run it wants", async () => {
+  const statuses = ["failed", "failed", "failed", "completed", "completed"];
+  const items = historyOf([30, 10, 10, 10, 10], { 1: "last", 3: "last" });
+  const pagesFor = async (...ordinals: number[]) =>
+    lookUp({ items, size: 10, statuses, errorRunIds: ordinals.map((ordinal) => run(ordinal)) });
+  assert.deepEqual(await pagesFor(3), { pages: [undefined, 60, 50], reasons: ["reason 3"] });
+  assert.deepEqual(await pagesFor(3, 1), { pages: [undefined, 60, 50, 40, 30], reasons: ["reason 3", "reason 1"] });
+  assert.deepEqual(await pagesFor(2), { pages: [undefined, 60, 50, 40, 30], reasons: [undefined] }, "run 2 has none");
+  assert.deepEqual((await lookUp({ items, size: 10, statuses })).pages, [undefined], "nothing was asked for");
+  const foreign = await lookUp({ items, size: 10, statuses, errorRunIds: ["run-without-an-ordinal"] });
+  assert.equal(foreign.pages.length, 7, "it could be anywhere");
+});
+
+test("a lookup reads at most 8 older pages and never the same one twice", async () => {
+  const statuses = ["failed", "completed"];
+  for (const [newer, expected] of [
+    [89, "reason 1"],
+    [90, undefined],
+  ] as const) {
+    const found = await lookUp({ items: historyOf([5, newer], { 1: "last" }), size: 10, statuses, errorRunIds: [run(1)] });
+    assert.deepEqual([found.pages.length, found.reasons], [9, [expected]], `${newer} newer items`);
+  }
+  const items = historyOf([5, 40], { 1: "last" });
+  const stuck = (before: number) => ({ items: [{ runId: run(2) }], hasMore: true, earlierPosition: before });
+  assert.deepEqual((await lookUp({ items, size: 10, statuses, errorRunIds: [run(1)], older: stuck })).pages, [undefined, 35]);
+});
+
+test("an older page that fails keeps the reasons found so far, except when T3 wants a new sign-in", async () => {
+  const statuses = ["failed", "failed", "completed"];
+  const items = historyOf([10, 10, 10], { 1: "last", 2: "last" });
+  const failAt = (position: number, error: Error) => (before: number) => {
+    if (before === position) throw error;
+    return livePage(items, 10, before);
+  };
+  const base = { items, size: 10, statuses, errorRunIds: [run(1), run(2)] };
+  const kept = await lookUp({ ...base, older: failAt(10, new TransientError("network")) });
+  assert.deepEqual(kept, { pages: [undefined, 20, 10], reasons: [undefined, "reason 2"] });
+  await assert.rejects(lookUp({ ...base, older: failAt(10, new ReauthRequiredError(401)) }), ReauthRequiredError);
+});
+
+/** Run 2 failed. Its reason is two pages behind the newest item. Runs 3 and 4 came later. */
+function failedBehindNewerRuns(bridge: Bridge, last: "completed" | "running", tasks: unknown[] = []) {
+  bridge.t3.read = reading(["completed", "failed", "completed", last], [], { pendingBackgroundTasks: tasks });
+  bridge.t3.history = { items: historyOf([40, 5, 12, 12], { 2: "last" }), size: 10 };
+}
+
+const WITH_REASON = ["2/failed/reason 2"];
+
+test("every path that sends a failed run finds its reason behind newer runs", async () => {
+  type Path = (bridge: Bridge, last: "completed" | "running") => Promise<Post[]>;
+  const newest = (last: string) => (last === "completed" ? 4 : 3);
+  const paths: Record<string, Path> = {
+    "held turn": (bridge, last) => {
+      failedBehindNewerRuns(bridge, last);
+      return bridge.settle(failedEvent(2));
+    },
+    "covered turn": (bridge, last) => {
+      bridge.t3.read = new TransientError("network");
+      bridge.t3.onRead = () => {
+        if (bridge.t3.reads.length === 2) failedBehindNewerRuns(bridge, last, [PR_WATCH]);
+      };
+      return bridge.cycle([{ type: "thread.run_settled", events: [failedEvent(2), settledEvent(newest(last))] }]);
+    },
+    "late event": async (bridge, last) => {
+      failedBehindNewerRuns(bridge, last, [PR_WATCH]);
+      assert.deepEqual(await bridge.settle(settledEvent(newest(last))), []);
+      assert.equal(bridge.held().length, 1);
+      return bridge.settle(failedEvent(2));
+    },
+    "active thread check": (bridge, last) => {
+      const [registration] = bridge.store.listRegistrations();
+      assert.ok(registration);
+      bridge.store.upsertRegistration({ ...registration, lastKnownStatus: "running", settledRunId: run(1) });
+      failedBehindNewerRuns(bridge, last);
+      return bridge.cycle([], 3);
+    },
+  };
+  for (const [name, path] of Object.entries(paths)) {
+    for (const last of ["completed", "running"] as const) {
+      await withBridge(async (bridge) => {
+        bridge.register();
+        bridge.t3.wait = working;
+        assert.deepEqual(short(await path(bridge, last)), WITH_REASON, `${name}, ${last}`);
+      }, name === "active thread check" ? EVERY_CYCLE : {});
+    }
+  }
+});
+
+test("a check of a held turn finds the reason of a later failure behind newer runs", async () => {
+  for (const [name, wait] of [
+    ["the wait timed out", working],
+    ["the wait answered for the earlier run", answered(1)],
+    ["the wait stopped at a question", { ...working, timedOut: false, pendingQuestionRequestIds: ["q-1"] }],
+    ["there is no wait", { result: { available: false, reason: "unsupported" } }],
+  ] as Array<[string, unknown]>) {
+    for (const last of ["completed", "running"] as const) {
+      await withBridge(async (bridge) => {
+        bridge.register();
+        bridge.t3.wait = working;
+        bridge.t3.read = reading(["completed"], [], { pendingBackgroundTasks: [SUBAGENT] });
+        assert.deepEqual(await bridge.settle(settledEvent(1)), [], name);
+        bridge.t3.wait = wait;
+        failedBehindNewerRuns(bridge, last, [SUBAGENT]);
+        assert.deepEqual(short(await bridge.cycle()), WITH_REASON, `${name}, ${last}`);
+      });
+    }
+  }
+});
+
+test("a gap snapshot finds the reason of a run whose later items fill the first page", async () => {
+  await withBridge(async (bridge) => {
+    bridge.register();
+    bridge.t3.read = reading(["failed"]);
+    bridge.t3.history = { items: historyOf([30], { 1: 2 }), size: 10 };
+    assert.deepEqual(short(await bridge.cycle([GAP])), ["1/failed/reason 1"]);
+    assert.deepEqual(bridge.t3.pagesRead, [[undefined], [undefined, 20, 10]]);
+  });
+});
+
+test("a failure more than 8 pages back is sent without a reason", async () => {
+  await withBridge(async (bridge) => {
+    bridge.register();
+    bridge.t3.read = reading(["failed", "completed"]);
+    bridge.t3.history = { items: historyOf([5, 200], { 1: "last" }), size: 10 };
+    const posts = await bridge.settle(failedEvent(1));
+    assert.deepEqual(posts.map((post) => [post.runId, post.outcome, "error" in post]), [[run(1), "failed", false]]);
+    assert.deepEqual(bridge.t3.pagesRead.map((pages) => pages.length), [9]);
+  });
+});
+
+test("an active thread check reads again only for a missing reason that an older page can hold", async () => {
+  const start = (bridge: Bridge) => {
+    bridge.register(PARENT, { lastKnownStatus: "running", settledRunId: run(1) });
+    bridge.t3.read = reading(["completed", "failed", "completed"]);
+  };
+  for (const [name, items, reads, expected] of [
+    ["one page without a reason", historyOf([2, 2, 2], {}), 1, "2/failed/-"],
+    ["the reason is on the first page", historyOf([20, 5, 2], { 2: "last" }), 1, "2/failed/reason 2"],
+    ["the reason is on an older page", historyOf([20, 5, 20], { 2: "last" }), 2, "2/failed/reason 2"],
+  ] as const) {
+    await withBridge(async (bridge) => {
+      start(bridge);
+      bridge.t3.history = { items, size: 10 };
+      assert.deepEqual(short(await bridge.cycle([], 2)), [expected], name);
+      assert.equal(bridge.t3.reads.length, reads, name);
+    }, EVERY_CYCLE);
+  }
+  for (const error of [new TransientError("network"), new ReauthRequiredError(401)]) {
+    await withBridge(async (bridge) => {
+      start(bridge);
+      bridge.t3.history = { items: historyOf([20, 5, 20], { 2: "last" }), size: 10 };
+      bridge.t3.onRead = () => {
+        if (bridge.t3.reads.length === 2) bridge.t3.read = error;
+      };
+      const cycles = bridge.cycle([], 2);
+      if (error instanceof ReauthRequiredError) await assert.rejects(cycles, ReauthRequiredError);
+      else assert.deepEqual(short(await cycles), ["2/failed/-"], "the first read still counts");
+    }, EVERY_CYCLE);
+  }
 });
 
 test("a chat message shows the reason only when there is one", () => {

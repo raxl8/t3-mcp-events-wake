@@ -20,6 +20,7 @@ import {
   isStaleCursorMessage,
   type EventsSession,
   type ThreadListResult,
+  type ThreadReadInput,
   type ThreadReadResult,
   type ThreadWaitInput,
   type ThreadWaitResult,
@@ -108,7 +109,7 @@ export class JsonRpcEventsSession implements EventsSession {
     return parsePollPage(result);
   }
 
-  async readThread(input: { environmentId: string; threadId: string }): Promise<ThreadReadResult> {
+  async readThread(input: ThreadReadInput): Promise<ThreadReadResult> {
     try {
       return await requestThreadRead(
         {

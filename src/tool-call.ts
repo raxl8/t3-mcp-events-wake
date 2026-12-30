@@ -1,8 +1,16 @@
-import { earlierItemsPosition, parseThreadRead, withRunErrors, withSecretRequests } from "./domain.ts";
+import {
+  earlierItemsPosition,
+  earlierPositionForRuns,
+  errorForRun,
+  parseThreadRead,
+  withRunErrors,
+  withSecretRequests,
+} from "./domain.ts";
 import { THREAD_READ_TOOL, THREAD_WAIT_TOOL, schemaHasInput, threadReadArguments } from "./protocol.ts";
 import {
   ReauthRequiredError,
   TransientError,
+  type ThreadReadInput,
   type ThreadReadResult,
   type ThreadWaitInput,
   type ThreadWaitResult,
@@ -39,10 +47,13 @@ function isUnsupported(raw: unknown, mapped: Error): boolean {
 }
 
 const MAX_THREAD_READ_EXTRA_PAGES = 4;
+/** A failed run can be several turns back, so the search for its reason goes further. */
+const MAX_ERROR_LOOKUP_EXTRA_PAGES = 8;
 
 /**
  * Read a thread. While a run is active, also read older pages of its items,
- * because a secret card can wait behind more activity than one page holds. A
+ * because a secret card can wait behind more activity than one page holds.
+ * `errorRunIds` also reads older pages until each of those runs has its reason. A
  * first page that fails throws the error as it came. An older page that fails
  * ends the search and keeps what was read, unless T3 wants a new sign-in.
  */
@@ -52,7 +63,7 @@ export async function requestThreadRead(
     callTool(params: { name: string; arguments: Record<string, unknown> }): Promise<ToolResult>;
     mapError(error: unknown): Error;
   },
-  input: { environmentId: string; threadId: string },
+  input: ThreadReadInput,
 ): Promise<ThreadReadResult> {
   const listed = await rpc.listTools();
   const tool = listed.tools?.find((item) => item.name === THREAD_READ_TOOL);
@@ -68,12 +79,21 @@ export async function requestThreadRead(
   const view = parseThreadRead(payload);
   if (!view) return { available: false };
   const { activeRunId } = view;
-  if (activeRunId === null || !schemaHasInput(tool.inputSchema, "beforePosition")) return { available: true, view };
+  const { errorRunIds = [] } = input;
+  const maxPages = Math.max(
+    activeRunId !== null ? MAX_THREAD_READ_EXTRA_PAGES : 0,
+    errorRunIds.length > 0 ? MAX_ERROR_LOOKUP_EXTRA_PAGES : 0,
+  );
+  if (maxPages === 0 || !schemaHasInput(tool.inputSchema, "beforePosition")) return { available: true, view };
 
   let { pendingRequests, runErrors = [] } = view;
   let previous = Number.POSITIVE_INFINITY;
-  for (let page = 0; page < MAX_THREAD_READ_EXTRA_PAGES; page += 1) {
-    const position = earlierItemsPosition(payload, activeRunId);
+  for (let page = 0; page < maxPages; page += 1) {
+    const found = { ...view, runErrors };
+    const missingRunIds = errorRunIds.filter((runId) => errorForRun(found, runId) === undefined);
+    const activePosition =
+      activeRunId !== null && page < MAX_THREAD_READ_EXTRA_PAGES ? earlierItemsPosition(payload, activeRunId) : null;
+    const position = activePosition ?? earlierPositionForRuns(payload, input.threadId, missingRunIds);
     if (position === null || position >= previous) break;
     previous = position;
     try {

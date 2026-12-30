@@ -11,7 +11,9 @@ import {
   isPollEventType,
   isSettledWake,
   readLineage,
+  runsMissingErrors,
   wakesFromSnapshot,
+  withErrorsFrom,
   type PollEvent,
   type PollEventType,
   type PollPage,
@@ -290,7 +292,7 @@ export class SyncEngine {
     if (!isSettledWake(wake) || !this.needsReason(wake)) return { wake };
     try {
       const { environmentId, threadId } = registration;
-      const read = await session.readThread({ environmentId, threadId });
+      const read = await session.readThread({ environmentId, threadId, errorRunIds: [wake.body.runId] });
       if (!read.available) return { wake };
       const { view } = read;
       const error = errorForRun(view, wake.body.runId) ?? wake.body.error;
@@ -299,6 +301,28 @@ export class SyncEngine {
     } catch {
       this.logLine(`failed run sent without a thread read thread=${registration.threadId}`);
       return { wake };
+    }
+  }
+
+  /** Add the reason of a failed run that is on an older page than the snapshot. The snapshot stays as it is when that fails. */
+  private async withOlderErrors(
+    session: BridgeSession,
+    registration: Registration,
+    view: ThreadReadView,
+  ): Promise<ThreadReadView> {
+    const { whitelist } = this.live();
+    const failed = wakesFromSnapshot(registration, view, iso(this.clock))
+      .filter(isSettledWake)
+      .filter((wake) => allows(whitelist, registration, wake.body.runId) && this.needsReason(wake));
+    const errorRunIds = runsMissingErrors(view, failed.map((wake) => wake.body.runId));
+    if (errorRunIds.length === 0) return view;
+    const { environmentId, threadId } = registration;
+    try {
+      const read = await session.readThread({ environmentId, threadId, errorRunIds });
+      return read.available ? withErrorsFrom(view, read.view) : view;
+    } catch (error) {
+      if (error instanceof ReauthRequiredError || UnauthorizedError.isInstance(error)) throw error;
+      return view;
     }
   }
 
@@ -564,22 +588,23 @@ export class SyncEngine {
         continue;
       }
       const { whitelist } = this.live();
-      const found = wakesFromSnapshot(registration, read.view, now);
+      const view = await this.withOlderErrors(session, registration, read.view);
+      const found = wakesFromSnapshot(registration, view, now);
       const visible = found.filter((wake) => allows(whitelist, registration, wake.body.runId));
       // The Worker holds nothing, so a settle that delegated work withholds has to be found by a later snapshot.
       const readAgain =
-        hasDeferredTerminalSettle(registration, read.view, whitelist) ||
-        hasDeferredWaitingRun(registration, read.view, whitelist);
+        hasDeferredTerminalSettle(registration, view, whitelist) ||
+        hasDeferredWaitingRun(registration, view, whitelist);
       if (visible.length === 0) {
         if (found.length === 0) {
-          updates.push({ ...runningRegistration(registration, read.view), snapshotted: !readAgain });
+          updates.push({ ...runningRegistration(registration, view), snapshotted: !readAgain });
         }
         continue;
       }
       let next = registration;
       for (const wake of visible) {
-        queued.push(this.routedWake(wake, withFreshLabels(registration, read.view)));
-        next = nextRegistration(next, wake, read.view);
+        queued.push(this.routedWake(wake, withFreshLabels(registration, view)));
+        next = nextRegistration(next, wake, view);
       }
       updates.push({ ...next, snapshotted: !readAgain });
     }

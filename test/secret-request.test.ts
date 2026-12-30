@@ -23,6 +23,7 @@ import {
   START,
   answered,
   inputEvent,
+  livePage,
   readPayload,
   run,
   settledEvent,
@@ -490,9 +491,7 @@ async function readPaged(options: {
     const before = args.beforePosition as number | undefined;
     pages.push(before);
     if (before !== undefined && options.older) return options.older(before);
-    const end = before ?? items.length;
-    const start = Math.max(0, end - 100);
-    return { ...reading(items.slice(start, end), statuses), hasMore: start > 0, earlierPosition: start };
+    return { ...reading([], statuses), ...livePage(items, 100, before) };
   };
   const tools = [{ name: "t3_thread_read", inputSchema }];
   const input = { environmentId: ENV_ID, threadId: THREAD };
@@ -531,6 +530,19 @@ test("a secret behind newer activity of the active run is found on an older page
   assert.deepEqual(anonymous.found, found, "an item without a run does not end the search");
   const raw = await readPaged({ count: 150, item: (position) => tool(position, decodeURIComponent(RUN2)) });
   assert.deepEqual(raw.found, found);
+});
+
+test("a secret is found through the page fields that a live T3 returns", async () => {
+  const older = (before: number) =>
+    before === 100
+      ? { ...reading([tool(50)], ["completed", "running"]), hasMore: true, earlierPosition: 50 }
+      : { ...reading([{ ...SECOND, position: 0 }], ["completed", "running"]), hasMore: true };
+  // 199 newer items and the card fill two pages, so the first page ends at position 100 with `hasMore: false`.
+  assert.deepEqual(await readPaged({ count: 199, older }), {
+    pages: [undefined, 100, 50],
+    available: true,
+    found: [[SECRET.itemId, SECRET.title]],
+  });
 });
 
 test("older pages are read only while they can hold the active run's items", async () => {
