@@ -4,6 +4,7 @@ import test from "node:test";
 import { formatHumanWake } from "../src/channels.ts";
 import {
   errorForRun,
+  failedRunWakesFromSnapshot,
   formatErrorText,
   ingestEvent,
   parseThreadRead,
@@ -26,6 +27,7 @@ import {
   settledEvent,
   withBridge,
   working,
+  type Bridge,
   type Post,
 } from "./settle-harness.ts";
 
@@ -345,6 +347,174 @@ test("a failed run in a project that is not enrolled sends nothing", async () =>
   }
 });
 
+const reason = (ordinal: number) => errorItem(ordinal, { title: undefined, text: `reason ${ordinal}` });
+const short = (posts: Post[]) =>
+  posts
+    .filter((post) => post.eventType === "thread.run_settled")
+    .map((post) => `${/\d+$/.exec(post.runId ?? "")?.[0]}/${post.outcome}/${post.error ?? "-"}`);
+const heldRuns = (bridge: Bridge) => bridge.held().map((held) => held.triggerRunId);
+
+test("an earlier or unattributed error is not given to a later failed run", async () => {
+  for (const [name, items, thread] of [
+    ["unnamed item", [errorItem(1, { runId: null, text: "prior failure" })], {}],
+    ["thread error", [], { lastError: "prior failure" }],
+  ] as const) {
+    await withBridge(async (bridge) => {
+      bridge.register();
+      bridge.t3.read = reading(["failed"], [reason(1), ...items], thread);
+      assert.deepEqual(short(await bridge.settle(failedEvent(1))), ["1/failed/reason 1"], name);
+      bridge.t3.read = reading(["failed", "failed"], [reason(1), ...items], thread);
+      assert.deepEqual(short(await bridge.settle(failedEvent(2))), ["2/failed/-"], name);
+    });
+  }
+});
+
+test("a proven failure keeps the thread registered while a pull request watch is open", async () => {
+  await withBridge(async (bridge) => {
+    bridge.register();
+    bridge.t3.wait = working;
+    bridge.t3.read = reading(["completed"], [], { pendingBackgroundTasks: [PR_WATCH] });
+    assert.deepEqual(await bridge.settle(settledEvent(1)), []);
+    bridge.t3.wait = answered(2, "failed");
+    bridge.t3.read = reading(["completed", "failed"], [reason(2)], { pendingBackgroundTasks: [PR_WATCH] });
+    assert.deepEqual(short(await bridge.cycle()), ["2/failed/reason 2"]);
+    assert.equal(bridge.store.listRegistrations().length, 1);
+    bridge.t3.read = reading(["completed", "failed", "failed"], [reason(2), reason(3)]);
+    assert.deepEqual(short(await bridge.settle(failedEvent(3))), ["3/failed/reason 3"]);
+    assert.equal(bridge.store.listRegistrations().length, 0, "nothing is open any more");
+  }, { autoUnregister: true });
+});
+
+test("another run's error text does not ask for a person on this run's wake", async () => {
+  const items = [reason(2), errorItem(1, { text: "NEEDS ALEXIAN" })];
+  const flags = (posts: Post[]) => posts.map((post) => [post.runId, post.needsAlexian]);
+  const cases: Array<[string, Parameters<Bridge["cycle"]>[0]]> = [
+    ["failed", [{ type: "thread.run_settled", events: [failedEvent(2)] }]],
+    ["failed", [GAP]],
+    ["completed", [GAP]],
+    ["failed", []],
+  ];
+  for (const [last, pages = []] of cases) {
+    await withBridge(async (bridge) => {
+      bridge.register(PARENT, { lastKnownStatus: "running", settledRunId: run(1) });
+      bridge.t3.read = reading(["failed", last], items);
+      assert.deepEqual(flags(await bridge.cycle(pages, 3)), [[run(2), undefined]], `${last} ${pages.length}`);
+    }, EVERY_CYCLE);
+  }
+  await withBridge(async (bridge) => {
+    bridge.register();
+    bridge.t3.read = reading(["failed"], items);
+    assert.deepEqual(flags(await bridge.settle(failedEvent(1))), [[run(1), true]], "its own text still counts");
+  });
+});
+
+test("a run that failed before it started is sent although a retry already runs", async () => {
+  for (const autoUnregister of [false, true]) {
+    await withBridge(async (bridge) => {
+      bridge.register(PARENT, { lastKnownStatus: "running", settledRunId: run(1) });
+      const read = reading(["completed", "failed", "running"], [reason(2)]);
+      bridge.t3.read = {
+        ...read,
+        recentRuns: read.recentRuns.map((entry, index) => (index === 1 ? { ...entry, completedAt: null } : entry)).reverse(),
+      };
+      assert.deepEqual(short(await bridge.cycle([], 3)), ["2/failed/reason 2"]);
+      assert.equal(bridge.store.listRegistrations()[0]?.lastKnownStatus, "running");
+      bridge.t3.wait = answered(3);
+      bridge.t3.read = reading(["completed", "failed", "completed"], [reason(2)]);
+      assert.deepEqual(short(await bridge.settle(settledEvent(3), 3)), ["3/completed/-"]);
+    }, { ...EVERY_CYCLE, autoUnregister });
+  }
+});
+
+test("a retry does not hide a failure from a held turn", async () => {
+  await withBridge(async (bridge) => {
+    bridge.register();
+    bridge.t3.wait = working;
+    bridge.t3.read = reading(["completed"], [], { pendingBackgroundTasks: [PR_WATCH] });
+    assert.deepEqual(await bridge.settle(settledEvent(1)), []);
+    bridge.t3.read = reading(["completed", "failed", "running"], [reason(2)], { pendingBackgroundTasks: [PR_WATCH] });
+    assert.deepEqual(short(await bridge.cycle([], 3)), ["2/failed/reason 2"]);
+    bridge.t3.wait = answered(3);
+    bridge.t3.read = reading(["completed", "failed", "completed"], [reason(2)]);
+    assert.deepEqual(short(await bridge.settle(settledEvent(3))), ["3/completed/-"]);
+  }, EVERY_CYCLE);
+});
+
+test("failed runs come from a snapshot oldest first, after the recorded settle", () => {
+  const base = { environmentId: ENV_ID, threadId: PARENT, runId: null, projectId: null, title: null, link: null };
+  const registration = emptyRegistration({ ...base, registeredAt: "" });
+  const read = view(reading(["failed", "completed", "failed", "failed", "completed", "running"]));
+  const undated = { ...read, recentRuns: read.recentRuns.map((entry) => ({ ...entry })).reverse() };
+  for (const entry of undated.recentRuns) if (entry.status === "failed") entry.completedAt = null;
+  const found = (extra: Partial<typeof registration>) =>
+    failedRunWakesFromSnapshot({ ...registration, ...extra }, undated, "now").map((wake) => wake.body);
+  assert.deepEqual(found({}).map((body) => body.runId), [run(1), run(3), run(4)]);
+  assert.deepEqual(found({ settledRunId: decodeURIComponent(run(3)) }).map((body) => body.runId), [run(4)]);
+  assert.deepEqual(found({ runId: run(3), settledRunId: run(5) }).map((body) => body.runId), [run(3)]);
+  assert.deepEqual(found({ runId: run(3), settledRunId: run(3) }), []);
+  const end = read.recentRuns[4]?.completedAt;
+  assert.equal(found({ settledRunId: run(3) })[0]?.occurredAt, end, "an undated run ended before the next one");
+});
+
+test("a failure that arrives behind a later held turn is sent at once and leaves the hold", async () => {
+  for (const [name, broken, expected] of [
+    ["readable", false, "1/failed/reason 1"],
+    ["transient read error", true, "1/failed/-"],
+  ] as const) {
+    await withBridge(async (bridge) => {
+      bridge.register();
+      bridge.t3.wait = working;
+      const read = reading(["failed", "completed"], [reason(1)], { pendingBackgroundTasks: [PR_WATCH] });
+      bridge.t3.read = read;
+      assert.deepEqual(await bridge.settle(settledEvent(2)), [], name);
+      const before = bridge.store.listRegistrations();
+      if (broken) bridge.t3.read = new TransientError("network");
+      const posts = await bridge.settle(failedEvent(1));
+      assert.deepEqual(short(posts), [expected], name);
+      assert.equal(posts[0]?.title, broken ? "fixture" : TITLE, name);
+      assert.deepEqual(heldRuns(bridge), [run(2)], name);
+      assert.deepEqual(bridge.store.listRegistrations(), before, name);
+      bridge.t3.wait = answered(2);
+      bridge.t3.read = reading(["failed", "completed"], [reason(1)]);
+      assert.deepEqual(short(await bridge.cycle([], 2)), ["2/completed/-"], name);
+    });
+  }
+  await withBridge(async (bridge) => {
+    bridge.register();
+    bridge.t3.wait = working;
+    bridge.t3.read = reading(["failed", "completed"], [reason(1)], { pendingBackgroundTasks: [PR_WATCH] });
+    await bridge.settle(settledEvent(2));
+    bridge.t3.read = new ReauthRequiredError(401);
+    await assert.rejects(bridge.settle(failedEvent(1)), ReauthRequiredError);
+    assert.deepEqual(heldRuns(bridge), [run(2)]);
+  });
+});
+
+test("a read error on the first of two turns on one page does not lose its failure", async () => {
+  for (const [second, tasks, expected] of [
+    ["failed", [], ["1/failed/reason 1", "2/failed/reason 2"]],
+    ["completed", [PR_WATCH], ["1/failed/reason 1"]],
+  ] as const) {
+    await withBridge(async (bridge) => {
+      bridge.register();
+      bridge.t3.wait = working;
+      bridge.t3.read = new TransientError("network");
+      bridge.t3.onRead = () => {
+        if (bridge.t3.reads.length === 2) {
+          bridge.t3.read = reading(["failed", second], [reason(1), reason(2)], { pendingBackgroundTasks: tasks });
+        }
+      };
+      const events = [failedEvent(1), settledEvent(2, { outcome: second })];
+      assert.deepEqual(short(await bridge.cycle([{ type: "thread.run_settled", events }])), expected, second);
+      assert.deepEqual(heldRuns(bridge), second === "completed" ? [run(2)] : []);
+      bridge.t3.wait = answered(2);
+      bridge.t3.read = reading(["failed", second], [reason(1), reason(2)]);
+      const rest = second === "completed" ? ["2/completed/-"] : [];
+      assert.deepEqual(short(await bridge.settle(failedEvent(1), 2)), rest, "each run wakes once");
+    });
+  }
+});
+
 const view = (raw: unknown) => {
   const parsed = parseThreadRead(raw);
   assert.ok(parsed);
@@ -363,12 +533,6 @@ test("an error belongs to the run that T3 names", () => {
   const unplaced = ["One.", "Two."].map((text) => errorItem(1, { position: undefined, text }));
   assert.equal(errorForRun(view(reading(["failed"], unplaced)), run(1)), "Provider error: Two.");
 
-  const unnamed = view(reading(["failed", "failed"], [errorItem(1, { runId: null })]));
-  assert.equal(errorForRun(unnamed, run(2)), PROVIDER_ERROR);
-  assert.equal(errorForRun(unnamed, run(1)), undefined, "an unnamed error is only about the latest run");
-  const threadError = view(reading(["failed", "failed"], [], { lastError: "Thread error." }));
-  assert.equal(errorForRun(threadError, run(2)), "Thread error.");
-  assert.equal(errorForRun(threadError, run(1)), undefined);
   const read = reading(["failed"]);
   const own = { ...read, recentRuns: read.recentRuns.map((entry) => ({ ...entry, errorMessage: "Run error." })) };
   assert.equal(errorForRun(view(own), run(1)), "Run error.");

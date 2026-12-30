@@ -16,7 +16,7 @@ import {
   type WatchNotice,
   type WatchOutcome,
 } from "./notice.ts";
-import { canonicalRunIdKey, sameRunId } from "./run-id.ts";
+import { canonicalRunIdKey, parseRunOrdinalForThread, sameRunId } from "./run-id.ts";
 
 export {
   INPUT_KINDS,
@@ -740,8 +740,6 @@ export type ThreadReadView = {
   /** The payload had a field that says whether input is pending, so status alone does not decide it. */
   hasExplicitPendingRequestInfo?: boolean;
   runErrors?: ThreadRunErrorView[];
-  /** The thread's own error, which does not say which run it is from. */
-  lastError?: string | null;
 } & ThreadLineage;
 
 function parseQuestionIds(...values: readonly unknown[]): string[] {
@@ -874,15 +872,19 @@ function parseRunErrors(record: Record<string, unknown>, thread: Record<string, 
   return withRunErrors([], errors);
 }
 
-/** Why a run failed. An error that names no run counts only for the thread's latest run. */
+/** The view without the runs and errors of other runs. An error that names no run could be from any of them. */
+export function runScopedView(view: ThreadReadView, runId: string): ThreadReadView {
+  return {
+    ...view,
+    runErrors: (view.runErrors ?? []).filter((entry) => entry.runId !== null && sameRunId(entry.runId, runId)),
+    recentRuns: view.recentRuns.filter((run) => sameRunId(run.runId, runId)),
+  };
+}
+
+/** Why a run failed. Only an error that T3 ties to this run counts. */
 export function errorForRun(view: ThreadReadView, runId: string): string | undefined {
-  const errors = view.runErrors ?? [];
-  const named =
-    errors.find((entry) => entry.runId !== null && sameRunId(entry.runId, runId))?.message ??
-    view.recentRuns.find((run) => sameRunId(run.runId, runId))?.error;
-  if (named) return named;
-  if (view.latestRunId !== null && !sameRunId(view.latestRunId, runId)) return undefined;
-  return errors.find((entry) => entry.runId === null)?.message ?? view.lastError ?? undefined;
+  const own = runScopedView(view, runId);
+  return own.runErrors?.[0]?.message ?? own.recentRuns[0]?.error;
 }
 
 export function parseThreadRead(raw: unknown): ThreadReadView | undefined {
@@ -905,9 +907,6 @@ export function parseThreadRead(raw: unknown): ThreadReadView | undefined {
     });
   }
   const runErrors = parseRunErrors(record, thread);
-  const lastError = [thread.lastError, record.lastError]
-    .map((error) => ownError({ error }))
-    .find((error) => error !== null);
   const pending =
     thread.pendingRequestCount !== undefined ? thread.pendingRequestCount : record.pendingRequestCount;
   const hasPendingCount = typeof pending === "number" && Number.isFinite(pending);
@@ -945,7 +944,6 @@ export function parseThreadRead(raw: unknown): ThreadReadView | undefined {
     waitingForInput,
     hasExplicitPendingRequestInfo,
     ...(runErrors.length > 0 ? { runErrors } : {}),
-    ...(lastError ? { lastError } : {}),
     ...readLineage(thread, record),
   };
 }
@@ -1020,6 +1018,15 @@ export function settledWakeFromSnapshot(
   const run = pickRun(registration, view);
   if (!run || !isOutcome(run.status)) return undefined;
   if (registration.settledRunId !== null && sameRunId(run.runId, registration.settledRunId)) return undefined;
+  return snapshotSettle(registration, view, { ...run, status: run.status }, occurredAt);
+}
+
+function snapshotSettle(
+  registration: Registration,
+  view: ThreadReadView,
+  run: ThreadRunView & { status: Outcome },
+  occurredAt: string,
+): SettledWake {
   const error = run.status === "failed" ? errorForRun(view, run.runId) : undefined;
   return {
     dedupKey: settledDedupKey(registration.threadId, run.runId),
@@ -1044,6 +1051,35 @@ export function settledWakeFromSnapshot(
       }),
     },
   };
+}
+
+/**
+ * One wake for each failed run after the recorded settle, oldest first. A retry
+ * can hide a run that failed before it started, and T3 sends no event for it.
+ */
+export function failedRunWakesFromSnapshot(
+  registration: Registration,
+  view: ThreadReadView,
+  occurredAt: string,
+): SettledWake[] {
+  const { threadId, runId: pinned, settledRunId } = registration;
+  const ordinalOf = (runId: string) => parseRunOrdinalForThread(threadId, runId);
+  const settledOrdinal = settledRunId === null ? null : ordinalOf(settledRunId);
+  const isOwed = (runId: string): boolean => {
+    if (pinned !== null && !sameRunId(runId, pinned)) return false;
+    const ordinal = ordinalOf(runId);
+    if (pinned === null && settledOrdinal !== null && ordinal !== null) return ordinal > settledOrdinal;
+    return settledRunId === null || !sameRunId(runId, settledRunId);
+  };
+  const runs = [...view.recentRuns].sort(
+    (left, right) => (ordinalOf(left.runId) ?? 0) - (ordinalOf(right.runId) ?? 0),
+  );
+  return runs.flatMap((run, index) => {
+    if (run.status !== "failed" || !isOwed(run.runId)) return [];
+    // A run without an end time ended before the next run did, so an old one still counts as old.
+    const endedBy = runs.slice(index).find((later) => later.completedAt !== null)?.completedAt;
+    return [snapshotSettle(registration, view, { ...run, status: "failed" }, endedBy ?? occurredAt)];
+  });
 }
 
 /**

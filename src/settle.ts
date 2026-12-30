@@ -8,13 +8,14 @@ import {
 import {
   allows,
   errorForRun,
+  failedRunWakesFromSnapshot,
   inputWake,
   isWaitingForDelegatedWork,
   pendingInputWakesFromSnapshot,
   pickRun,
   requestIsForRegistration,
+  runScopedView,
   settledDedupKey,
-  settledWakeFromSnapshot,
   type Outcome,
   type Registration,
   type SettledWake,
@@ -42,8 +43,6 @@ export type SettleContext = {
 };
 
 type ThreadKey = { environmentId: string; threadId: string; runId: string | null };
-
-type ThreadFacts = Pick<ThreadReadView, "projectId" | "title" | "link">;
 
 export function sameRegistration(left: ThreadKey, right: ThreadKey): boolean {
   return (
@@ -200,7 +199,7 @@ function keepHeld(
 
 type Delivery = {
   wake: SettledWake;
-  facts: ThreadFacts | undefined;
+  facts: ThreadReadView | undefined;
   latestRunId: string | null;
   /** A question from the same snapshot is still open, so the registration has to outlive this wake. */
   deferRetire: boolean;
@@ -210,6 +209,32 @@ type Delivery = {
   workOpen?: boolean;
   note: string;
 };
+
+/** Queue a failed run that is not the turn a check decided. The registration is left to that turn. */
+function queueFailure(
+  ctx: SettleContext,
+  registration: Registration,
+  wake: SettledWake,
+  facts: ThreadReadView | undefined,
+): boolean {
+  const { store, config } = ctx;
+  const { runId } = wake.body;
+  if (store.hasInboxDedupKey(wake.dedupKey) || !allows(config.whitelist, registration, runId)) return false;
+  const error = (facts && errorForRun(facts, runId)) ?? wake.body.error;
+  const projectId = facts?.projectId ?? wake.body.projectId;
+  const failed: SettledWake = { ...wake, body: { ...wake.body, projectId, ...(error ? { error } : {}) } };
+  if (facts) markNeedsAlexian(failed, runScopedView(facts, runId));
+  const routed = withRouting(failed, facts ? withFreshLabels(registration, facts) : registration);
+  return store.acceptWake(routed, iso(ctx.clock), targetFor(config, registration, routed.body.projectId), true);
+}
+
+/** The failed runs among the turns that another wake answers for, oldest first. Each one still gets its own wake. */
+function coveredFailures(held: HeldWorkstream, wake: SettledWake): SettledWake[] {
+  const ordinalOf = (entry: SettledWake) => parseRunOrdinalForThread(held.threadId, entry.body.runId) ?? 0;
+  return [...held.coveredWakes, held.triggerWake]
+    .filter((entry) => entry.body.outcome === "failed" && entry.dedupKey !== wake.dedupKey)
+    .sort((left, right) => ordinalOf(left) - ordinalOf(right));
+}
 
 /**
  * Queue the wake, advance the registration, and drop the held row in one
@@ -228,10 +253,14 @@ function deliver(ctx: SettleContext, held: HeldWorkstream, delivery: Delivery): 
     log.log(delivery.note);
     const routed = withRouting(wake, facts ? withFreshLabels(registration, facts) : registration);
     let accepted = false;
+    for (const failed of coveredFailures(live, wake)) {
+      if (queueFailure(ctx, registration, failed, facts)) accepted = true;
+    }
     // The answer can be a run that no event or snapshot check has seen, so the whitelist applies here too.
     // An empty run whitelist lets a registration for one run receive the run that answers its workstream.
     if (allows(config.whitelist, registration, routed.body.runId)) {
-      accepted = store.acceptWake(routed, now, targetFor(config, registration, routed.body.projectId), true);
+      const target = targetFor(config, registration, routed.body.projectId);
+      if (store.acceptWake(routed, now, target, true)) accepted = true;
     } else {
       store.rememberWake(wake, now);
       log.log(`workstream filtered_by_whitelist thread=${held.threadId} run=${wake.body.runId}`);
@@ -332,16 +361,16 @@ async function checkActiveThread(ctx: SettleContext, held: HeldWorkstream, optio
   const read = await readHeldThread(ctx, held);
   if (ctx.signal?.aborted) return false;
   const view = read?.available ? read.view : undefined;
-  const failed = view && unannouncedFailure(ctx, held, view);
+  const failed = view && unannouncedFailures(ctx, held, view)[0];
   if (failed) return deliverFailure(ctx, held, failed, view, options);
   keepActive(ctx, held, view);
   return false;
 }
 
 /** Undefined when the read failed and a later one may succeed. */
-async function readHeldThread(ctx: SettleContext, held: HeldWorkstream): Promise<ThreadReadResult | undefined> {
+async function readHeldThread(ctx: SettleContext, key: ThreadKey): Promise<ThreadReadResult | undefined> {
   try {
-    return await ctx.session.readThread({ environmentId: held.environmentId, threadId: held.threadId });
+    return await ctx.session.readThread({ environmentId: key.environmentId, threadId: key.threadId });
   } catch (error) {
     if (ctx.signal?.aborted || !(error instanceof TransientError)) throw error;
     return undefined;
@@ -424,22 +453,22 @@ function answerWake(
   };
 }
 
-/** A failed run that the view shows and no wake reported yet. A run before the held one means that the read lags. */
-function unannouncedFailure(ctx: SettleContext, held: HeldWorkstream, view: ThreadReadView): SettledWake | undefined {
+/** The failed runs that the view shows and no wake reported yet. A run before the held one can mean that the read lags. */
+function unannouncedFailures(ctx: SettleContext, held: HeldWorkstream, view: ThreadReadView): SettledWake[] {
   const registration = currentRegistration(ctx.store, held);
-  if (!registration) return undefined;
-  const settled = settledWakeFromSnapshot(registration, view, iso(ctx.clock));
-  if (settled?.body.outcome !== "failed") return undefined;
-  if (!allows(ctx.config.whitelist, registration, settled.body.runId)) return undefined;
-  if (ctx.store.hasInboxDedupKey(settled.dedupKey)) return undefined;
-  if (isNewerRun(held.threadId, held.triggerRunId, settled.body.runId)) return undefined;
-  return isStaleSnapshotSettle(ctx.config, settled.body, ctx.clock.now()) ? undefined : settled;
+  if (!registration) return [];
+  return failedRunWakesFromSnapshot(registration, view, iso(ctx.clock)).filter(
+    ({ dedupKey, body }) =>
+      allows(ctx.config.whitelist, registration, body.runId) &&
+      !ctx.store.hasInboxDedupKey(dedupKey) &&
+      !isNewerRun(held.threadId, held.triggerRunId, body.runId) &&
+      !isStaleSnapshotSettle(ctx.config, body, ctx.clock.now()),
+  );
 }
 
 /** An unannounced failure of a later run than the held one. A read that contradicts the held turn itself is no proof. */
 function laterFailure(ctx: SettleContext, held: HeldWorkstream, view: ThreadReadView): SettledWake | undefined {
-  const failed = unannouncedFailure(ctx, held, view);
-  return failed && !sameRunId(failed.body.runId, held.triggerRunId) ? failed : undefined;
+  return unannouncedFailures(ctx, held, view).find((failed) => !sameRunId(failed.body.runId, held.triggerRunId));
 }
 
 /** Whether `runId` is a later run of the thread than `than`. False when the thread does not own both. */
@@ -449,7 +478,7 @@ function isNewerRun(threadId: string, runId: string, than: string): boolean {
   return ordinal !== null && other !== null && ordinal > other;
 }
 
-function hasNewerRun(threadId: string, view: ThreadReadView, runId: string): boolean {
+export function hasNewerRun(threadId: string, view: ThreadReadView, runId: string): boolean {
   if (view.activeRunId !== null && !sameRunId(view.activeRunId, runId)) return true;
   return view.latestRunId !== null && isNewerRun(threadId, view.latestRunId, runId);
 }
@@ -470,7 +499,7 @@ function deliverFailure(
   const requestIds = asks ? namedRequestIds(view) : [];
   // An unnamed question is left to its event, which has the id that keeps it to one wake.
   if (requestIds.length > 0) queueInputs(ctx, held, requestIds, askingRunId(held, view), view);
-  markNeedsAlexian(wake, view);
+  markNeedsAlexian(wake, runScopedView(view, runId));
   // This wake also answers for the held turn, so it keeps that turn's flag.
   if (held.triggerWake.body.needsAlexian) wake.body.needsAlexian = true;
   // A registration for one run is done when that run is, whatever else the thread does.
@@ -484,6 +513,42 @@ function deliverFailure(
     newerRun: followsThread && hasNewerRun(held.threadId, view, runId),
     workOpen: followsThread && isWaitingForDelegatedWork(view),
     note: `workstream failed thread=${held.threadId} run=${runId}`,
+  });
+}
+
+/** Whether a later run than this one is held for the registration. */
+export function isBehindHold(ctx: SettleContext, registration: Registration, wake: SettledWake): boolean {
+  const held = heldFor(ctx.store, registration, ctx.log);
+  return held !== undefined && isNewerRun(held.threadId, held.triggerRunId, wake.body.runId);
+}
+
+/** Send a failed run whose event came after a later run was held. That hold and the recorded settle stay as they are. */
+export async function deliverLateFailure(
+  ctx: SettleContext,
+  matched: Registration,
+  wake: SettledWake,
+): Promise<boolean> {
+  const read = await readHeldThread(ctx, matched);
+  if (ctx.signal?.aborted) return false;
+  return ctx.store.transaction(() => {
+    const registration = currentRegistration(ctx.store, matched);
+    if (!registration) return false;
+    ctx.log.log(`workstream failed thread=${matched.threadId} run=${wake.body.runId} behind a later held run`);
+    return queueFailure(ctx, registration, wake, read?.available ? read.view : undefined);
+  });
+}
+
+/** Send the failed runs that a held later turn replaced, so that they do not wait for its delegated work. */
+async function sendCoveredFailures(ctx: SettleContext, held: HeldWorkstream): Promise<void> {
+  const owed = coveredFailures(held, held.triggerWake).filter((wake) => !ctx.store.hasInboxDedupKey(wake.dedupKey));
+  if (owed.length === 0) return;
+  const read = await readHeldThread(ctx, held);
+  // Without a read the reason is still missing. The next check tries again, and the end of the hold sends them anyway.
+  if (!read || ctx.signal?.aborted) return;
+  ctx.store.transaction(() => {
+    const registration = liveHold(ctx, held) && currentRegistration(ctx.store, held);
+    if (!registration) return;
+    for (const wake of owed) queueFailure(ctx, registration, wake, read.available ? read.view : undefined);
   });
 }
 
@@ -524,7 +589,7 @@ async function concludeWithoutWait(
     ? { available: true, view: options.facts }
     : await readHeldThread(ctx, held);
   if (ctx.signal?.aborted) return false;
-  const failed = read?.available ? unannouncedFailure(ctx, held, read.view) : undefined;
+  const failed = read?.available ? unannouncedFailures(ctx, held, read.view)[0] : undefined;
   if (read?.available && failed) return deliverFailure(ctx, held, failed, read.view, options);
   if (read?.available && isWaitingForDelegatedWork(read.view, heldRun(ctx, held, read.view))) {
     keepActive(ctx, held, read.view);
@@ -560,6 +625,8 @@ export async function evaluateHeldSettle(
   const { environmentId, threadId } = held;
   const trigger = held.triggerWake;
   if (trigger.body.outcome === "failed") return concludeFailedTurn(ctx, held, options);
+  await sendCoveredFailures(ctx, held);
+  if (ctx.signal?.aborted) return false;
 
   const waited = await session.waitThread({
     environmentId,
@@ -628,6 +695,7 @@ export async function evaluateHeldSettle(
     case "proven": {
       const { resultRunId, outcome, occurredAt } = verdict;
       const wake = answerWake(ctx, held, view, { runId: resultRunId, outcome, occurredAt });
+      if (outcome === "failed") return deliverFailure(ctx, held, wake, view, options);
       return deliver(ctx, held, {
         wake,
         facts: view,
