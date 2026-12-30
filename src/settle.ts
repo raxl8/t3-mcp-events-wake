@@ -7,23 +7,27 @@ import {
 } from "./config.ts";
 import {
   allows,
+  errorForRun,
   inputWake,
   isWaitingForDelegatedWork,
   pendingInputWakesFromSnapshot,
   pickRun,
   requestIsForRegistration,
   settledDedupKey,
+  settledWakeFromSnapshot,
+  type Outcome,
   type Registration,
   type SettledWake,
   type ThreadReadView,
   type Whitelist,
 } from "./domain.ts";
 import { classifyTurn } from "./notice.ts";
-import { selectWebhookTargetName, shouldAutoUnregister, withRouting } from "./policy.ts";
+import { selectWebhookTargetName, shouldAutoUnregister, withFreshLabels, withRouting } from "./policy.ts";
 import type { PollSelection } from "./protocol.ts";
 import type { Logger } from "./redact.ts";
 import { ReauthRequiredError, TransientError, type EventsSession, type ThreadReadResult } from "./session.ts";
 import { nextRegistration, type HeldWorkstream, type OnMalformedHeld, type Store } from "./store.ts";
+import { isStaleSnapshotSettle, markNeedsAlexian } from "./wake-policy.ts";
 import { evaluateWorkstreamProof, maxOwnedRunId, parseRunOrdinalForThread, sameRunId } from "./workstream.ts";
 
 /** What a settle check needs from the poll loop. The session changes on reconnect, so build one per use. */
@@ -200,6 +204,10 @@ type Delivery = {
   latestRunId: string | null;
   /** A question from the same snapshot is still open, so the registration has to outlive this wake. */
   deferRetire: boolean;
+  /** The thread already moved on to a later run, so its registration stays active. */
+  newerRun?: boolean;
+  /** Delegated work is still open and can start another run, so this wake does not retire the thread. */
+  workOpen?: boolean;
   note: string;
 };
 
@@ -218,7 +226,7 @@ function deliver(ctx: SettleContext, held: HeldWorkstream, delivery: Delivery): 
     store.clearHeldWorkstream(held.environmentId, held.threadId, held.runId);
     if (!registration) return false;
     log.log(delivery.note);
-    const routed = withRouting(wake, registration);
+    const routed = withRouting(wake, facts ? withFreshLabels(registration, facts) : registration);
     let accepted = false;
     // The answer can be a run that no event or snapshot check has seen, so the whitelist applies here too.
     // An empty run whitelist lets a registration for one run receive the run that answers its workstream.
@@ -238,16 +246,17 @@ function deliver(ctx: SettleContext, held: HeldWorkstream, delivery: Delivery): 
       store.rememberWake({ dedupKey, body: { ...wake.body, runId: latestRunId, eventId: null } }, now);
     }
     const next = nextRegistration(registration, wake, facts);
+    const status = delivery.newerRun ? "running" : next.lastKnownStatus;
     const settled: Registration = {
       ...next,
       // Snapshots and auto-enroll compare this with the thread's latest run, which can be newer than the answer.
       settledRunId: latestRunId ?? next.settledRunId,
       prWatchEnded: registration.prWatchEnded,
       // Stored, so a later check does not retire the thread while that question is open either.
-      lastKnownStatus: delivery.deferRetire ? "needs_input" : next.lastKnownStatus,
+      lastKnownStatus: delivery.deferRetire ? "needs_input" : status,
     };
     store.upsertRegistration(settled);
-    retireIfDone(store, config, settled, ctx.watch, log, now);
+    if (!delivery.workOpen) retireIfDone(store, config, settled, ctx.watch, log, now);
     return accepted;
   });
 }
@@ -314,11 +323,19 @@ function queueInputs(
   });
 }
 
-/** Read the thread while its delegated work runs, because a wait that timed out does not have to name a question. */
-async function checkActiveThread(ctx: SettleContext, held: HeldWorkstream): Promise<void> {
+/**
+ * Read the thread while its delegated work runs, because a wait that timed out
+ * does not have to name a question or a later run that failed. Returns true
+ * when a failed wake was queued.
+ */
+async function checkActiveThread(ctx: SettleContext, held: HeldWorkstream, options: CheckOptions): Promise<boolean> {
   const read = await readHeldThread(ctx, held);
-  if (ctx.signal?.aborted) return;
-  keepActive(ctx, held, read?.available ? read.view : undefined);
+  if (ctx.signal?.aborted) return false;
+  const view = read?.available ? read.view : undefined;
+  const failed = view && unannouncedFailure(ctx, held, view);
+  if (failed) return deliverFailure(ctx, held, failed, view, options);
+  keepActive(ctx, held, view);
+  return false;
 }
 
 /** Undefined when the read failed and a later one may succeed. */
@@ -375,12 +392,126 @@ function keepActive(ctx: SettleContext, held: HeldWorkstream, view: ThreadReadVi
   keepHeld(ctx, held, "delegated work still active", patch);
 }
 
+/** The wake for the run that answers a held turn. It keeps the event id of the held turn when both are one run. */
+function answerWake(
+  ctx: SettleContext,
+  held: HeldWorkstream,
+  view: ThreadReadView,
+  answer: { runId: string; outcome: Outcome; occurredAt: string | null },
+): SettledWake {
+  const { body } = held.triggerWake;
+  const isTrigger = sameRunId(answer.runId, body.runId);
+  const error =
+    answer.outcome === "failed" ? (errorForRun(view, answer.runId) ?? (isTrigger ? body.error : undefined)) : undefined;
+  return {
+    dedupKey: settledDedupKey(held.threadId, answer.runId),
+    body: {
+      ...body,
+      projectId: view.projectId ?? body.projectId,
+      runId: answer.runId,
+      outcome: answer.outcome,
+      occurredAt: answer.occurredAt ?? body.occurredAt,
+      eventId: isTrigger ? body.eventId : null,
+      ...(error ? { error } : {}),
+      notice:
+        body.notice.class === "coding_round_finished"
+          ? body.notice
+          : classifyTurn({
+              explicitUrls: view.link ? [view.link] : [],
+              registrationLink: currentRegistration(ctx.store, held)?.link ?? null,
+            }),
+    },
+  };
+}
+
+/** A failed run that the view shows and no wake reported yet. A run before the held one means that the read lags. */
+function unannouncedFailure(ctx: SettleContext, held: HeldWorkstream, view: ThreadReadView): SettledWake | undefined {
+  const registration = currentRegistration(ctx.store, held);
+  if (!registration) return undefined;
+  const settled = settledWakeFromSnapshot(registration, view, iso(ctx.clock));
+  if (settled?.body.outcome !== "failed") return undefined;
+  if (!allows(ctx.config.whitelist, registration, settled.body.runId)) return undefined;
+  if (ctx.store.hasInboxDedupKey(settled.dedupKey)) return undefined;
+  if (isNewerRun(held.threadId, held.triggerRunId, settled.body.runId)) return undefined;
+  return isStaleSnapshotSettle(ctx.config, settled.body, ctx.clock.now()) ? undefined : settled;
+}
+
+/** An unannounced failure of a later run than the held one. A read that contradicts the held turn itself is no proof. */
+function laterFailure(ctx: SettleContext, held: HeldWorkstream, view: ThreadReadView): SettledWake | undefined {
+  const failed = unannouncedFailure(ctx, held, view);
+  return failed && !sameRunId(failed.body.runId, held.triggerRunId) ? failed : undefined;
+}
+
+/** Whether `runId` is a later run of the thread than `than`. False when the thread does not own both. */
+function isNewerRun(threadId: string, runId: string, than: string): boolean {
+  const ordinal = parseRunOrdinalForThread(threadId, runId);
+  const other = parseRunOrdinalForThread(threadId, than);
+  return ordinal !== null && other !== null && ordinal > other;
+}
+
+function hasNewerRun(threadId: string, view: ThreadReadView, runId: string): boolean {
+  if (view.activeRunId !== null && !sameRunId(view.activeRunId, runId)) return true;
+  return view.latestRunId !== null && isNewerRun(threadId, view.latestRunId, runId);
+}
+
 /**
- * Decide a check that `t3_thread_wait` could not answer. A thread that still
- * shows delegated work stays held for as long as it does. Otherwise a `final`
- * failure ends the hold at once, and any other one counts toward the limit. An
- * open question keeps the hold through a failure that is not final, and goes
- * out before the settle of a final one.
+ * Send a failed run's wake at once, whatever delegated work or later run the
+ * view shows. An open question goes out first and keeps the thread registered.
+ */
+function deliverFailure(
+  ctx: SettleContext,
+  held: HeldWorkstream,
+  wake: SettledWake,
+  view: ThreadReadView,
+  options: CheckOptions,
+): boolean {
+  const { runId } = wake.body;
+  const asks = hasSendableInput(ctx, held, view);
+  const requestIds = asks ? namedRequestIds(view) : [];
+  // An unnamed question is left to its event, which has the id that keeps it to one wake.
+  if (requestIds.length > 0) queueInputs(ctx, held, requestIds, askingRunId(held, view), view);
+  markNeedsAlexian(wake, view);
+  // This wake also answers for the held turn, so it keeps that turn's flag.
+  if (held.triggerWake.body.needsAlexian) wake.body.needsAlexian = true;
+  // A registration for one run is done when that run is, whatever else the thread does.
+  const followsThread = held.runId === null;
+  return deliver(ctx, held, {
+    wake,
+    facts: view,
+    // A later run is not settled by this one, so it is not recorded here.
+    latestRunId: null,
+    deferRetire: asks || options.deferRetire === true,
+    newerRun: followsThread && hasNewerRun(held.threadId, view, runId),
+    workOpen: followsThread && isWaitingForDelegatedWork(view),
+    note: `workstream failed thread=${held.threadId} run=${runId}`,
+  });
+}
+
+/** Deliver a held turn that failed. Only the reason and the current title are read, so nothing waits for delegated work. */
+async function concludeFailedTurn(ctx: SettleContext, held: HeldWorkstream, options: CheckOptions): Promise<boolean> {
+  let read: ThreadReadResult;
+  try {
+    read = options.facts
+      ? { available: true, view: options.facts }
+      : await ctx.session.readThread({ environmentId: held.environmentId, threadId: held.threadId });
+  } catch (error) {
+    if (ctx.signal?.aborted || !(error instanceof TransientError)) throw error;
+    return noteProbeFailure(ctx, held, error.message, options);
+  }
+  if (ctx.signal?.aborted) return false;
+  if (!read.available) return deliverFallback(ctx, held, "t3_thread_read is unavailable", options);
+  const { view } = read;
+  const { runId } = held.triggerWake.body;
+  const occurredAt = view.recentRuns.find((run) => sameRunId(run.runId, runId))?.completedAt ?? null;
+  return deliverFailure(ctx, held, answerWake(ctx, held, view, { runId, outcome: "failed", occurredAt }), view, options);
+}
+
+/**
+ * Decide a check that `t3_thread_wait` could not answer. A later run that failed
+ * is sent at once. A thread that still shows delegated work stays held for as
+ * long as it does. Otherwise a `final` failure ends the hold at once, and any
+ * other one counts toward the limit. An open question keeps the hold through a
+ * failure that is not final, and goes out before the settle of a final one.
  */
 async function concludeWithoutWait(
   ctx: SettleContext,
@@ -393,6 +524,8 @@ async function concludeWithoutWait(
     ? { available: true, view: options.facts }
     : await readHeldThread(ctx, held);
   if (ctx.signal?.aborted) return false;
+  const failed = read?.available ? unannouncedFailure(ctx, held, read.view) : undefined;
+  if (read?.available && failed) return deliverFailure(ctx, held, failed, read.view, options);
   if (read?.available && isWaitingForDelegatedWork(read.view, heldRun(ctx, held, read.view))) {
     keepActive(ctx, held, read.view);
     return false;
@@ -415,7 +548,8 @@ async function concludeWithoutWait(
 
 /**
  * Ask T3 whether the held thread's whole workstream settled, and deliver,
- * keep holding, or fall back. Returns true when a settled wake was queued.
+ * keep holding, or fall back. A turn that failed is delivered without asking.
+ * Returns true when a settled wake was queued.
  */
 export async function evaluateHeldSettle(
   ctx: SettleContext,
@@ -425,6 +559,7 @@ export async function evaluateHeldSettle(
   const { config, session } = ctx;
   const { environmentId, threadId } = held;
   const trigger = held.triggerWake;
+  if (trigger.body.outcome === "failed") return concludeFailedTurn(ctx, held, options);
 
   const waited = await session.waitThread({
     environmentId,
@@ -455,12 +590,13 @@ export async function evaluateHeldSettle(
         `workstream delegated_question thread=${threadId} requests=${wait.pendingQuestionRequestIds.join(",")}`,
       );
     }
+    const failed = view && laterFailure(ctx, held, view);
+    if (failed) return deliverFailure(ctx, held, failed, view, { ...options, deferRetire: true });
     keepHeld(ctx, held, "delegated question pending");
     return false;
   }
   if (wait.timedOut === true) {
-    await checkActiveThread(ctx, held);
-    return false;
+    return checkActiveThread(ctx, held, options);
   }
 
   let read: ThreadReadResult;
@@ -484,33 +620,20 @@ export async function evaluateHeldSettle(
     minRequiredRunId: lastKnownRunId,
     fallbackOutcome: trigger.body.outcome,
   });
+  const failed = laterFailure(ctx, held, view);
+  if (failed && !(verdict.kind === "proven" && sameRunId(verdict.resultRunId, failed.body.runId))) {
+    return deliverFailure(ctx, held, failed, view, options);
+  }
   switch (verdict.kind) {
     case "proven": {
-      const registration = currentRegistration(ctx.store, held);
-      const wake: SettledWake = {
-        dedupKey: settledDedupKey(threadId, verdict.resultRunId),
-        body: {
-          ...trigger.body,
-          projectId: view.projectId ?? trigger.body.projectId,
-          runId: verdict.resultRunId,
-          outcome: verdict.outcome,
-          occurredAt: verdict.occurredAt ?? trigger.body.occurredAt,
-          eventId: sameRunId(verdict.resultRunId, trigger.body.runId) ? trigger.body.eventId : null,
-          notice:
-            trigger.body.notice.class === "coding_round_finished"
-              ? trigger.body.notice
-              : classifyTurn({
-                  explicitUrls: view.link ? [view.link] : [],
-                  registrationLink: registration?.link ?? null,
-                }),
-        },
-      };
+      const { resultRunId, outcome, occurredAt } = verdict;
+      const wake = answerWake(ctx, held, view, { runId: resultRunId, outcome, occurredAt });
       return deliver(ctx, held, {
         wake,
         facts: view,
         latestRunId: view.latestRunId,
         deferRetire: options.deferRetire === true,
-        note: `workstream settled thread=${threadId} run=${verdict.resultRunId} outcome=${verdict.outcome}`,
+        note: `workstream settled thread=${threadId} run=${resultRunId} outcome=${outcome}`,
       });
     }
     case "pending_input":

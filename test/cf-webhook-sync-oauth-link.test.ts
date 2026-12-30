@@ -1254,6 +1254,7 @@ async function delegatorWorker(mode: "webhook" | "poll", config: Partial<CfConfi
       const response = await runtime.fetch(await signedBody(secret, { ...event, name }, headers));
       assert.equal(response.status, 200);
     },
+    bodies: () => hits.map((hit) => JSON.parse(hit.body) as Record<string, unknown>),
     wakes: () =>
       hits.map((hit) => {
         const wake = JSON.parse(hit.body) as { eventType: string; requestId: string | null; runId: string | null };
@@ -1289,6 +1290,26 @@ test("a Worker settle withheld by delegated work survives questions and watch wa
     await bridge.sync();
     await bridge.sync();
     assert.deepEqual(bridge.wakes().slice(3), [["thread.run_settled", delegatorRun(1)]], mode);
+  }
+});
+
+test("a Worker snapshot sends a failed run at once with its reason and current title", async () => {
+  for (const mode of ["webhook", "poll"] as const) {
+    const bridge = await delegatorWorker(mode);
+    const read = delegatorRead(["failed"], {
+      title: "Renamed thread",
+      pendingBackgroundTasks: [DELEGATED_TASK],
+      items: [{ type: "error", runId: delegatorRun(1), title: "Provider error", text: "Overloaded." }],
+    });
+    bridge.session.readResult = read;
+    await bridge.sync(true);
+    await bridge.sync(true);
+    await bridge.send("thread.run_settled", { runId: delegatorRun(1), outcome: "failed" });
+    assert.deepEqual(
+      bridge.bodies().map((body) => [body.runId, body.outcome, body.title, body.error]),
+      [[delegatorRun(1), "failed", "Renamed thread", "Provider error: Overloaded."]],
+      mode,
+    );
   }
 });
 

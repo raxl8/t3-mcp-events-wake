@@ -12,6 +12,7 @@ Node process: one wake when a thread's whole workstream settles.
 - A held turn is not sent without proof while `t3_thread_read` shows delegated work, even when `t3_thread_wait` is missing or its answers are unusable.
 - `WHITELIST_RUN_IDS` also applies to the run that answers a held turn. While a thread is held, its delegated children's questions are polled for too.
 - A gap whose snapshot reads failed is retried on the next cycle. A thread that already started a newer run is no longer auto-unregistered. The last point also applies to the Worker.
+- A run that ends in `failed` wakes at once, even while delegated work or a pull request watch is open. The wake has the reason in the new optional field `error`, and the thread's current title. Node also finds a run that failed before it started, for which T3 sends no event. The Worker finds one only in the snapshots it already takes. See [docs/protocol.md](docs/protocol.md#when-a-settled-turn-wakes).
 - An existing database gains the `held_workstream` and `held_workstream_quarantine` tables and an `outbox.settle_checked` column on first start. No rows are changed.
 - Delegated-task and subagent threads are no longer enrolled or read by snapshots unless `INCLUDE_SUBAGENT_CHILDREN` is true. User forks still are. A child's question wakes its registered parent. This also applies to the Worker.
 - Snapshot recovery runs after the live events on a truncated page, and no longer replays runs that ended long ago (`BRIDGE_SNAPSHOT_WAKE_MAX_AGE_MS`).

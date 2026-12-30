@@ -36,6 +36,7 @@ import {
   enrollmentConfigured,
   enrollmentMatches,
   enrollmentVisible,
+  withFreshLabels,
   withRouting,
 } from "./policy.ts";
 import type { PollArguments, PollSelection } from "./protocol.ts";
@@ -550,7 +551,7 @@ async function runCyclesBody(input: LoopInput & { maxCycles: number }): Promise<
       publish(config, store, iso(clock));
       await drain(input, cooled, guard);
     }
-    if (await checkActiveThreads(input, session, cycleState, checked)) {
+    if (await checkActiveThreads(input, session, cycleState, checked, watchMode)) {
       publish(config, store, iso(clock));
       await drain(input, cooled, guard);
     }
@@ -561,15 +562,16 @@ async function runCyclesBody(input: LoopInput & { maxCycles: number }): Promise<
 }
 
 /**
- * Read threads for requests that T3 sends no event for, such as a secret card.
- * Settles stay with the event and gap paths. Returns true when a registration
- * changed.
+ * Read threads for what T3 sends no event for: a secret card, or a run that
+ * failed before it started. Every other settle stays with the event and gap
+ * paths. Returns true when a registration changed.
  */
 async function checkActiveThreads(
   input: LoopInput,
   session: EventsSession,
   state: CycleState,
   checked: ReadonlySet<string>,
+  watch: PollSelection["watch"],
 ): Promise<boolean> {
   const { config, store, clock } = input;
   const lastChecks = state.lastActiveCheckAt;
@@ -597,16 +599,22 @@ async function checkActiveThreads(
     }
     if (input.signal?.aborted) return changed;
     if (!read.available) continue;
-    if (acceptActiveView(input, registration, read.view)) changed = true;
+    if (acceptActiveView(input, registration, read.view, watch)) changed = true;
   }
   return changed;
 }
 
 /**
- * Queue the secret requests that a read shows. Events and gap snapshots carry
- * every other question. Returns true when the registration changed.
+ * Queue the failed run and the secret requests that a read shows. Events and gap
+ * snapshots carry every other settle and question. Returns true when the
+ * registration changed.
  */
-function acceptActiveView(input: LoopInput, matched: Registration, view: ThreadReadView): boolean {
+function acceptActiveView(
+  input: LoopInput,
+  matched: Registration,
+  view: ThreadReadView,
+  watch: PollSelection["watch"],
+): boolean {
   const { config, store } = input;
   if (!config.includeSubagentChildren && isChildThread({ ...view, threadId: matched.threadId })) return false;
   const now = iso(input.clock);
@@ -615,6 +623,25 @@ function acceptActiveView(input: LoopInput, matched: Registration, view: ThreadR
     const current = store.listRegistrations().find((row) => sameRegistration(row, matched));
     if (!current) return false;
     let next = current.lastKnownStatus === "turn_ended" && startedNewRound(current, view) ? newRound(current) : current;
+    const settled = settledWakeFromSnapshot(next, view, now);
+    const failed =
+      settled?.body.outcome === "failed" &&
+      allows(config.whitelist, next, settled.body.runId) &&
+      !store.hasInboxDedupKey(settled.dedupKey)
+        ? settled
+        : undefined;
+    if (failed) {
+      markNeedsAlexian(failed, view);
+      if (isStaleSnapshotSettle(config, failed.body, input.clock.now())) {
+        recordStaleSettle(input, failed, now);
+      } else {
+        const routed = withRouting(failed, withFreshLabels(next, view));
+        store.acceptWake(routed, now, targetFor(config, next, routed.body.projectId), true);
+      }
+      next = nextRegistration(next, failed, view);
+      // A question that is still open has to outlive this wake.
+      if (hasPendingInput(view, pickRun(current, view) ?? null)) next = { ...next, lastKnownStatus: "needs_input" };
+    }
     for (const wake of pendingInputWakesFromSnapshot(current, view, now)) {
       if (wake.body.eventType !== "thread.needs_input" || wake.body.kind !== "secret_request") continue;
       if (!allows(config.whitelist, current, wake.body.runId)) continue;
@@ -630,6 +657,9 @@ function acceptActiveView(input: LoopInput, matched: Registration, view: ThreadR
     if (resumed) next = { ...next, lastKnownStatus: "running" };
     if (next === current) return false;
     store.upsertRegistration(next);
+    // Open delegated work can start another run, so the thread stays registered for it.
+    const workOpen = next.runId === null && isWaitingForDelegatedWork(view);
+    if (failed && !workOpen) retireIfDone(store, config, next, watch, input.log, now);
     return true;
   });
 }
@@ -828,7 +858,7 @@ function recordStaleSettle(input: LoopInput, wake: SettledWake, now: string): vo
   logFiltered(input.config, now, wake.body, "stale snapshot, recorded without a wake");
 }
 
-/** The settle that a snapshot shows while delegated work withholds it. A child thread is never held. */
+/** The settle that a snapshot shows while delegated work withholds it. A child thread is never held, nor is a failed run. */
 function withheldSettle(
   config: Config,
   registration: Registration,
@@ -838,7 +868,8 @@ function withheldSettle(
   if (isChildThread(registration)) return undefined;
   if (!isWaitingForDelegatedWork(view, pickRun(registration, view) ?? null)) return undefined;
   const settle = settledWakeFromSnapshot(registration, view, now);
-  if (!settle || !allows(config.whitelist, registration, settle.body.runId)) return undefined;
+  if (!settle || settle.body.outcome === "failed") return undefined;
+  if (!allows(config.whitelist, registration, settle.body.runId)) return undefined;
   markNeedsAlexian(settle, view);
   return settle;
 }
@@ -858,7 +889,7 @@ function acceptSnapshotWakes(
     if (isSettledWake(wake) && isStaleSnapshotSettle(config, wake.body, input.clock.now())) {
       recordStaleSettle(input, wake, now);
     } else {
-      const routed = withRouting(wake, registration);
+      const routed = withRouting(wake, withFreshLabels(next, view));
       store.acceptWake(routed, now, targetFor(config, registration, routed.body.projectId));
     }
     next = nextRegistration(next, wake, view);

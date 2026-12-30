@@ -78,6 +78,19 @@ function disagree(left: string | null | undefined, right: string | null | undefi
 }
 
 /**
+ * The wait and the read both say that the thread's latest run failed. Delegated
+ * work that is still open, such as an awaited pull request watch, cannot change that.
+ */
+function provesLatestRunFailed(threadId: string, wait: ThreadWaitView, read: ThreadReadView): boolean {
+  if (read.activeRunId !== null || wait.resultRunId === null) return false;
+  if (parseRunOrdinalForThread(threadId, wait.resultRunId) === null) return false;
+  if (toOutcome(wait.resultRunStatus ?? wait.status) !== "failed") return false;
+  const latestRunId = read.latestRunId ?? wait.resultRunId;
+  const latestRun = read.recentRuns.find((run) => sameRunId(run.runId, latestRunId));
+  return (latestRun?.status ?? read.status) === "failed";
+}
+
+/**
  * Decide whether T3 proved that a thread and its delegated work settled.
  * `seenBeforeRunId` is the latest run known before the wait was sent. T3 may
  * name an earlier run as the answer when that later run ended without a reply.
@@ -114,8 +127,11 @@ export function evaluateWorkstreamProof(input: {
   if (!isSettledThreadStatus(wait.status)) return { kind: "hold", reason: "wait status is not settled" };
 
   // Work that the read shows outranks a missing or foreign answer, which could end the hold early.
-  if (isWaitingForDelegatedWork(read)) return { kind: "hold", reason: "delegated work still active" };
-  if (read.activeRunId !== null || !isSettledThreadStatus(read.status)) {
+  const failed = provesLatestRunFailed(threadId, wait, read);
+  if (!failed && isWaitingForDelegatedWork(read)) return { kind: "hold", reason: "delegated work still active" };
+  // T3 also reports `waiting` for a thread whose run failed while delegated work is open.
+  const readSettled = isSettledThreadStatus(read.status) || (failed && read.status === "waiting");
+  if (read.activeRunId !== null || !readSettled) {
     return { kind: "hold", reason: "follow-up read shows active run" };
   }
   if (wait.resultRunId === null) {

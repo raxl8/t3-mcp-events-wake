@@ -23,6 +23,7 @@ import {
   enrollmentVisible,
   selectWebhookTargetName,
   shouldAutoUnregister,
+  withFreshLabels,
   withRouting,
 } from "../policy.ts";
 import { selectPollTypes, type ListedEventType, type PollArguments, type PollSelection } from "../protocol.ts";
@@ -510,7 +511,7 @@ export class SyncEngine {
       }
       let next = registration;
       for (const wake of visible) {
-        queued.push(this.routedWake(wake, registration));
+        queued.push(this.routedWake(wake, withFreshLabels(registration, read.view)));
         next = nextRegistration(next, wake, read.view);
       }
       updates.push({ ...next, snapshotted: !readAgain });
