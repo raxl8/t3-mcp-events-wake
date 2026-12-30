@@ -16,7 +16,7 @@ import {
   type WatchNotice,
   type WatchOutcome,
 } from "./notice.ts";
-import { canonicalRunIdKey, sameRunId } from "./run-id.ts";
+import { canonicalRunIdKey, parseRunOrdinalForThread, sameRunId } from "./run-id.ts";
 
 export {
   INPUT_KINDS,
@@ -59,6 +59,8 @@ export type RunSettledBody = BodyBase & {
   requestId: null;
   outcome: Outcome;
   kind: null;
+  /** Why the run failed, as T3 reported it. Set only when `outcome` is `failed` and T3 gave a reason. */
+  error?: string;
   notice: TurnNotice;
 };
 
@@ -248,6 +250,46 @@ function asString(value: unknown): string | null {
 
 function asBoolean(value: unknown): boolean {
   return value === true;
+}
+
+const MAX_ERROR_LENGTH = 1000;
+
+/** One line of text without control characters. Null when nothing is left. */
+function cleanText(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const text = value
+    .replace(/\p{Cc}/gu, (char) => (/\s/.test(char) ? " " : ""))
+    .replace(/\s+/g, " ")
+    .trim();
+  return text.length > 0 ? text : null;
+}
+
+/** One bounded line for a wake, from the parts of an error that T3 sent. Null when they hold no text. */
+export function formatErrorText(parts: { title?: unknown; text?: unknown; code?: unknown }): string | null {
+  const title = cleanText(parts.title);
+  const text = cleanText(parts.text);
+  const code = cleanText(typeof parts.code === "number" ? String(parts.code) : parts.code);
+  const message =
+    title && text && !text.toLowerCase().startsWith(title.toLowerCase()) ? `${title}: ${text}` : (text ?? title);
+  if (!message) return null;
+  const full = code && !message.includes(code) ? `${message} (${code})` : message;
+  if (full.length <= MAX_ERROR_LENGTH) return full;
+  // The cut can fall inside a surrogate pair.
+  return `${full.slice(0, MAX_ERROR_LENGTH - 3).replace(/[\uD800-\uDBFF]$/, "")}...`;
+}
+
+/** The error a run or an event reports about itself. */
+function ownError(source: Record<string, unknown>): string | null {
+  for (const value of [
+    source.error,
+    asRecord(source.error)?.message,
+    source.errorMessage,
+    asRecord(source.failure)?.message,
+  ]) {
+    const text = formatErrorText({ text: value });
+    if (text) return text;
+  }
+  return null;
 }
 
 export const CHILD_THREAD_PREFIXES = ["thread:delegated-task:", "thread:subagent:"] as const;
@@ -474,6 +516,7 @@ function ingestRequired(
   if (!registration) return { disposition: "ignore" };
   const projectId = asString(data.projectId) ?? registration.projectId;
   if (eventType === "thread.run_settled" && runId && outcomeRaw && isOutcome(outcomeRaw)) {
+    const error = outcomeRaw === "failed" ? ownError(data) : null;
     const notice = classifyTurn({
       explicitUrls: explicitUrls(data),
       registrationLink: registration.link,
@@ -496,6 +539,7 @@ function ingestRequired(
           requestId: null,
           outcome: outcomeRaw,
           kind: null,
+          ...(error ? { error } : {}),
           untrusted: true,
           notice,
         },
@@ -663,6 +707,14 @@ export type ThreadRunView = {
   runId: string;
   status: string;
   completedAt: string | null;
+  error?: string;
+};
+
+/** The latest `error` activity item of one run. Null `runId` means that T3 did not name the run. */
+export type ThreadRunErrorView = {
+  runId: string | null;
+  message: string;
+  position?: number;
 };
 
 export type PendingRequestView = {
@@ -687,6 +739,7 @@ export type ThreadReadView = {
   waitingForInput?: boolean;
   /** The payload had a field that says whether input is pending, so status alone does not decide it. */
   hasExplicitPendingRequestInfo?: boolean;
+  runErrors?: ThreadRunErrorView[];
 } & ThreadLineage;
 
 function parseQuestionIds(...values: readonly unknown[]): string[] {
@@ -777,6 +830,63 @@ function parsePendingSecretRequests(
   return requests;
 }
 
+function sameErrorRun(left: string | null, right: string | null): boolean {
+  return left === null || right === null ? left === right : sameRunId(left, right);
+}
+
+/** One error for each run: the one at the highest position, else the one from `newer`, else the last one listed. */
+export function withRunErrors(
+  older: readonly ThreadRunErrorView[],
+  newer: readonly ThreadRunErrorView[],
+): ThreadRunErrorView[] {
+  const merged: ThreadRunErrorView[] = [];
+  for (const entry of [...older, ...newer]) {
+    const index = merged.findIndex((known) => sameErrorRun(known.runId, entry.runId));
+    const known = merged[index];
+    if (!known) merged.push(entry);
+    else if (known.position === undefined || (entry.position ?? -1) >= known.position) merged[index] = entry;
+  }
+  return merged;
+}
+
+/** Only T3's own `error` items count. Assistant and tool text can mention errors that ended no run. */
+function parseRunErrors(record: Record<string, unknown>, thread: Record<string, unknown>): ThreadRunErrorView[] {
+  const errors: ThreadRunErrorView[] = [];
+  for (const entry of activityItems(record, thread)) {
+    const item = asRecord(entry);
+    if (item?.type !== "error") continue;
+    const failure = asRecord(item.failure);
+    const message = formatErrorText({
+      title: item.title,
+      text: [item.text, failure?.message, item.message].find((value) => cleanText(value) !== null),
+      code: failure?.code ?? item.code,
+    });
+    if (!message) continue;
+    const { position } = item;
+    errors.push({
+      runId: asString(item.runId),
+      message,
+      ...(typeof position === "number" && Number.isFinite(position) ? { position } : {}),
+    });
+  }
+  return withRunErrors([], errors);
+}
+
+/** The view without the runs and errors of other runs. An error that names no run could be from any of them. */
+export function runScopedView(view: ThreadReadView, runId: string): ThreadReadView {
+  return {
+    ...view,
+    runErrors: (view.runErrors ?? []).filter((entry) => entry.runId !== null && sameRunId(entry.runId, runId)),
+    recentRuns: view.recentRuns.filter((run) => sameRunId(run.runId, runId)),
+  };
+}
+
+/** Why a run failed. Only an error that T3 ties to this run counts. */
+export function errorForRun(view: ThreadReadView, runId: string): string | undefined {
+  const own = runScopedView(view, runId);
+  return own.runErrors?.[0]?.message ?? own.recentRuns[0]?.error;
+}
+
 export function parseThreadRead(raw: unknown): ThreadReadView | undefined {
   const record = asRecord(raw);
   if (!record) return undefined;
@@ -788,12 +898,15 @@ export function parseThreadRead(raw: unknown): ThreadReadView | undefined {
     const runId = run ? asString(run.runId) : null;
     const status = run ? asString(run.status) : null;
     if (!run || !runId || !status) continue;
+    const error = ownError(run);
     recentRuns.push({
       runId,
       status,
       completedAt: asString(run.completedAt),
+      ...(error ? { error } : {}),
     });
   }
+  const runErrors = parseRunErrors(record, thread);
   const pending =
     thread.pendingRequestCount !== undefined ? thread.pendingRequestCount : record.pendingRequestCount;
   const hasPendingCount = typeof pending === "number" && Number.isFinite(pending);
@@ -830,6 +943,7 @@ export function parseThreadRead(raw: unknown): ThreadReadView | undefined {
     pendingBackgroundTasks: parsePendingBackgroundTasks(record, thread),
     waitingForInput,
     hasExplicitPendingRequestInfo,
+    ...(runErrors.length > 0 ? { runErrors } : {}),
     ...readLineage(thread, record),
   };
 }
@@ -904,6 +1018,16 @@ export function settledWakeFromSnapshot(
   const run = pickRun(registration, view);
   if (!run || !isOutcome(run.status)) return undefined;
   if (registration.settledRunId !== null && sameRunId(run.runId, registration.settledRunId)) return undefined;
+  return snapshotSettle(registration, view, { ...run, status: run.status }, occurredAt);
+}
+
+function snapshotSettle(
+  registration: Registration,
+  view: ThreadReadView,
+  run: ThreadRunView & { status: Outcome },
+  occurredAt: string,
+): SettledWake {
+  const error = run.status === "failed" ? errorForRun(view, run.runId) : undefined;
   return {
     dedupKey: settledDedupKey(registration.threadId, run.runId),
     body: {
@@ -919,6 +1043,7 @@ export function settledWakeFromSnapshot(
       requestId: null,
       outcome: run.status,
       kind: null,
+      ...(error ? { error } : {}),
       untrusted: true,
       notice: classifyTurn({
         explicitUrls: view.link ? [view.link] : [],
@@ -929,8 +1054,38 @@ export function settledWakeFromSnapshot(
 }
 
 /**
+ * One wake for each failed run after the recorded settle, oldest first. A retry
+ * can hide a run that failed before it started, and T3 sends no event for it.
+ */
+export function failedRunWakesFromSnapshot(
+  registration: Registration,
+  view: ThreadReadView,
+  occurredAt: string,
+): SettledWake[] {
+  const { threadId, runId: pinned, settledRunId } = registration;
+  const ordinalOf = (runId: string) => parseRunOrdinalForThread(threadId, runId);
+  const settledOrdinal = settledRunId === null ? null : ordinalOf(settledRunId);
+  const isOwed = (runId: string): boolean => {
+    if (pinned !== null && !sameRunId(runId, pinned)) return false;
+    const ordinal = ordinalOf(runId);
+    if (pinned === null && settledOrdinal !== null && ordinal !== null) return ordinal > settledOrdinal;
+    return settledRunId === null || !sameRunId(runId, settledRunId);
+  };
+  const runs = [...view.recentRuns].sort(
+    (left, right) => (ordinalOf(left.runId) ?? 0) - (ordinalOf(right.runId) ?? 0),
+  );
+  return runs.flatMap((run, index) => {
+    if (run.status !== "failed" || !isOwed(run.runId)) return [];
+    // A run without an end time ended before the next run did, so an old one still counts as old.
+    const endedBy = runs.slice(index).find((later) => later.completedAt !== null)?.completedAt;
+    return [snapshotSettle(registration, view, { ...run, status: "failed" }, endedBy ?? occurredAt)];
+  });
+}
+
+/**
  * The registered run ended but delegated work withholds its wake. T3 reported
- * that run already, so only a hold or another snapshot can deliver it.
+ * that run already, so only a hold or another snapshot can deliver it. A failed
+ * run is never withheld.
  */
 export function hasDeferredTerminalSettle(
   registration: Registration,
@@ -939,7 +1094,11 @@ export function hasDeferredTerminalSettle(
 ): boolean {
   if (!isWaitingForDelegatedWork(view, pickRun(registration, view) ?? null)) return false;
   const settled = settledWakeFromSnapshot(registration, view, "");
-  return settled !== undefined && allows(whitelist, registration, settled.body.runId);
+  return (
+    settled !== undefined &&
+    settled.body.outcome !== "failed" &&
+    allows(whitelist, registration, settled.body.runId)
+  );
 }
 
 /**
@@ -1002,9 +1161,10 @@ export function wakesFromSnapshot(
   occurredAt: string,
 ): Wake[] {
   const run = pickRun(registration, view) ?? null;
-  const settled = isWaitingForDelegatedWork(view, run)
-    ? undefined
-    : settledWakeFromSnapshot(registration, view, occurredAt);
+  const settled =
+    run?.status === "failed" || !isWaitingForDelegatedWork(view, run)
+      ? settledWakeFromSnapshot(registration, view, occurredAt)
+      : undefined;
   const inputs = pendingInputWakesFromSnapshot(registration, view, occurredAt);
   return settled ? [settled, ...inputs] : inputs;
 }

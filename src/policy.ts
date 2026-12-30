@@ -30,6 +30,14 @@ export function enrollmentVisible(whitelist: Whitelist, thread: ThreadListItem):
   return true;
 }
 
+/** The registration with the thread's title and link as T3 has them now, so a renamed thread wakes under its new name. */
+export function withFreshLabels(
+  registration: Registration,
+  view: { title: string | null; link: string | null },
+): Registration {
+  return { ...registration, title: view.title ?? registration.title, link: view.link ?? registration.link };
+}
+
 export function withRouting(wake: Wake, registration: Registration): Wake {
   const body = { ...wake.body };
   if (registration.chatId) body.chatId = registration.chatId;

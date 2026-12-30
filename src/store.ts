@@ -114,6 +114,7 @@ function settledWakeError(raw: unknown): string | null {
     if (body[key] !== null && typeof body[key] !== "string") return `wake body has a bad ${key}`;
   }
   if (typeof body.outcome !== "string" || !isOutcome(body.outcome)) return "wake body has a bad outcome";
+  if (body.error !== undefined && typeof body.error !== "string") return "wake body has a bad error";
   if (!isTurnNotice(body.notice)) return "wake body has a bad notice";
   return null;
 }

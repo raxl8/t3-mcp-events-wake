@@ -66,7 +66,7 @@ The inbox and the outbox each store one row per dedup key. When a delivery is ac
 
 Every thread wake has `schemaVersion` 1 and `untrusted` true. `environmentId` is copied from the registration, because the event may omit it. `projectId` comes from the event when it is a string, otherwise from the registration.
 
-Optional routing fields are added only when the registration stored them: `title`, `link`, `chatId`, `conversationId`, `sessionId`, `replyTo`. They are omitted when unset. They are not null. `title` and `link` are operator metadata from register or from the thread list at enroll time.
+Optional routing fields are added only when they are known: `title`, `link`, `chatId`, `conversationId`, `sessionId`, `replyTo`. They are omitted when unset. They are not null. `title` and `link` come from the thread itself when the bridge has just read it. Otherwise they are the values from register, from the thread list at enroll time, or from an earlier read.
 
 `thread.run_settled`:
 
@@ -91,7 +91,7 @@ Optional routing fields are added only when the registration stored them: `title
 }
 ```
 
-`source` is `events` or `snapshot`. A snapshot sets `eventId` to null. `outcome` is `completed`, `failed`, `interrupted`, or `cancelled`. That is the run outcome, not CI. `notice` is either `{ "class": "coding_round_finished", "prUrl": "https://example.invalid/example/example/pull/1" }` when a pull request URL was parsed, or `{ "class": "coding_round_incomplete" }`.
+`source` is `events` or `snapshot`. A snapshot sets `eventId` to null. `outcome` is `completed`, `failed`, `interrupted`, or `cancelled`. That is the run outcome, not CI. When it is `failed`, the optional string `error` has the reason T3 gave, as one line of at most 1000 characters of untrusted text. The field is absent when there is no reason and for other outcomes. `notice` is either `{ "class": "coding_round_finished", "prUrl": "https://example.invalid/example/example/pull/1" }` when a pull request URL was parsed, or `{ "class": "coding_round_incomplete" }`.
 
 `thread.needs_input`:
 

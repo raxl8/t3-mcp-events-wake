@@ -20,7 +20,7 @@ import {
 } from "../src/domain.ts";
 import type { ListedEventType } from "../src/protocol.ts";
 
-import { ReauthRequiredError } from "../src/session.ts";
+import { ReauthRequiredError, TransientError } from "../src/session.ts";
 import {
   EVENTS_SUBSCRIBE_METHOD,
   EVENTS_UNSUBSCRIBE_METHOD,
@@ -1254,6 +1254,7 @@ async function delegatorWorker(mode: "webhook" | "poll", config: Partial<CfConfi
       const response = await runtime.fetch(await signedBody(secret, { ...event, name }, headers));
       assert.equal(response.status, 200);
     },
+    bodies: () => hits.map((hit) => JSON.parse(hit.body) as Record<string, unknown>),
     wakes: () =>
       hits.map((hit) => {
         const wake = JSON.parse(hit.body) as { eventType: string; requestId: string | null; runId: string | null };
@@ -1289,6 +1290,88 @@ test("a Worker settle withheld by delegated work survives questions and watch wa
     await bridge.sync();
     await bridge.sync();
     assert.deepEqual(bridge.wakes().slice(3), [["thread.run_settled", delegatorRun(1)]], mode);
+  }
+});
+
+test("a Worker snapshot sends a failed run at once with its reason and current title", async () => {
+  for (const mode of ["webhook", "poll"] as const) {
+    const bridge = await delegatorWorker(mode);
+    const read = delegatorRead(["failed"], {
+      title: "Renamed thread",
+      pendingBackgroundTasks: [DELEGATED_TASK],
+      items: [{ type: "error", runId: delegatorRun(1), title: "Provider error", text: "Overloaded." }],
+    });
+    bridge.session.readResult = read;
+    await bridge.sync(true);
+    await bridge.sync(true);
+    await bridge.send("thread.run_settled", { runId: delegatorRun(1), outcome: "failed" });
+    assert.deepEqual(
+      bridge.bodies().map((body) => [body.runId, body.outcome, body.title, body.error]),
+      [[delegatorRun(1), "failed", "Renamed thread", "Provider error: Overloaded."]],
+      mode,
+    );
+  }
+});
+
+test("a live failed run on a Worker has its reason and the current title", async () => {
+  const items = [{ type: "error", runId: delegatorRun(1), text: "Overloaded" }];
+  const failed = { runId: delegatorRun(1), outcome: "failed" };
+  for (const mode of ["webhook", "poll"] as const) {
+    for (const [name, fail, expected] of [
+      ["readable", undefined, ["failed", "Renamed", "Overloaded"]],
+      ["unavailable", async () => ({ available: false as const }), ["failed", "Old", undefined]],
+      ["transient", () => Promise.reject(new TransientError("network")), ["failed", "Old", undefined]],
+      ["signed out", () => Promise.reject(new ReauthRequiredError(401)), ["failed", "Old", undefined]],
+    ] as const) {
+      const bridge = await delegatorWorker(mode);
+      bridge.session.readResult = delegatorRead(["running"], { title: "Old" });
+      await bridge.sync();
+      bridge.session.readResult = delegatorRead(["failed"], { title: "Renamed", items });
+      if (fail) bridge.session.readThread = fail;
+      const { closed } = bridge.session;
+      await bridge.send("thread.run_settled", failed);
+      const label = `${mode}, ${name}`;
+      assert.deepEqual(bridge.bodies().map((body) => [body.outcome, body.title, body.error]), [expected], label);
+      assert.equal(bridge.session.closed, closed + 1, `${label}: the session is closed`);
+      const reads = bridge.session.reads.length;
+      await bridge.send("thread.run_settled", failed);
+      assert.equal(bridge.session.reads.length, reads, `${label}: a replay is not read again`);
+      assert.equal(bridge.bodies().length, 1, label);
+      const [row] = bridge.runtime.store.listRegistrations();
+      assert.deepEqual([row?.title, row?.settledRunId], [expected[1], delegatorRun(1)], label);
+    }
+  }
+});
+
+test("a session that cannot open or hangs does not hold back a pushed failure", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const opens: Array<() => Promise<BridgeSession>> = [
+    () => Promise.reject(new TransientError("network")),
+    () => new Promise(() => undefined),
+  ];
+  for (const open of opens) {
+    const session = new FakeSession();
+    session.listed = ["thread.run_settled", "thread.needs_input"].map((name) => ({ name, delivery: ["webhook"] }));
+    let live = false;
+    const { runtime, hits } = harness({ session, sessionFactory: () => (live ? open() : session) });
+    await runtime.fetch(admin("/admin/register", ADMIN, { ...registrationBody, runId: null }));
+    await runtime.syncTick();
+    live = true;
+    const secret = runtime.store.getSigningSecret();
+    assert.ok(secret);
+    const data = { threadId: THREAD, runId: RUN, outcome: "failed", occurredAt: WHEN, projectId: PROJECT };
+    const event = { name: "thread.run_settled", eventId: "evt-hang", timestamp: WHEN, data };
+    const headers = { "x-mcp-subscription-id": "sub-thread.run_settled" };
+    let done = false;
+    const pending = runtime.fetch(await signedBody(secret, event, headers)).finally(() => {
+      done = true;
+    });
+    for (let turn = 0; turn < 200 && !done; turn += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+      t.mock.timers.tick(100);
+    }
+    assert.equal((await pending).status, 200);
+    assert.deepEqual(hits.map((hit) => (JSON.parse(hit.body) as { outcome: string }).outcome), ["failed"]);
   }
 });
 

@@ -3,17 +3,20 @@ import { UnauthorizedError } from "@modelcontextprotocol/client";
 import { iso, type Clock } from "../clock.ts";
 import {
   allows,
+  errorForRun,
   hasDeferredTerminalSettle,
   hasDeferredWaitingRun,
   ingestEvent,
   isChildThread,
   isPollEventType,
+  isSettledWake,
   readLineage,
   wakesFromSnapshot,
   type PollEvent,
   type PollEventType,
   type PollPage,
   type Registration,
+  type ThreadReadView,
   type Wake,
   type Whitelist,
 } from "../domain.ts";
@@ -23,6 +26,7 @@ import {
   enrollmentVisible,
   selectWebhookTargetName,
   shouldAutoUnregister,
+  withFreshLabels,
   withRouting,
 } from "../policy.ts";
 import { selectPollTypes, type ListedEventType, type PollArguments, type PollSelection } from "../protocol.ts";
@@ -48,6 +52,8 @@ const PRUNE_INTERVAL_MS = 3_600_000;
 const AUTO_ENROLL_INTERVAL_MS = 30_000;
 const MAX_WEBHOOK_BYTES = 256 * 1024;
 const MAX_CHALLENGE_BYTES = 8 * 1024;
+/** T3 waits for the answer to a push, so a slow read must not hold the wake back. */
+const PUSH_READ_TIMEOUT_MS = 5_000;
 
 function sameRegistration(left: Registration, right: Registration): boolean {
   return left.environmentId === right.environmentId && left.threadId === right.threadId && left.runId === right.runId;
@@ -85,6 +91,9 @@ function watchFromWebhook(selection: WebhookSelection): PollSelection["watch"] {
   if (selection.watch === "not_webhook") return "not_pollable";
   return "absent";
 }
+
+/** A wake, and the thread as it was read for it. */
+type EnrichedWake = { wake: Wake; view?: ThreadReadView };
 
 export type SyncDeps = {
   store: SqlStore;
@@ -227,18 +236,70 @@ export class SyncEngine {
     }
     // The Worker does not hold settled threads, so child activity has nothing to recheck.
     if (ingress.disposition === "ignore" || ingress.disposition === "child_activity") return;
+    const { wake, view } = await this.enrichLive(ingress.wake, ingress.registration);
     const now = iso(this.clock);
     this.store.transaction(() => {
       const registration =
         this.store.listRegistrations().find((row) => sameRegistration(row, ingress.registration)) ??
         ingress.registration;
-      const routed = this.routedWake(ingress.wake, registration);
+      const routed = this.routedWake(wake, view ? withFreshLabels(registration, view) : registration);
       if (!this.store.acceptWake(routed.wake, now, routed.target)) return;
-      const next = nextRegistration(registration, ingress.wake);
+      const next = nextRegistration(registration, wake, view);
       this.store.upsertRegistration(next);
       this.retireIfDone(next, watch, now);
     });
     await this.delivery.drain();
+  }
+
+  private needsReason(wake: Wake): boolean {
+    return isSettledWake(wake) && wake.body.outcome === "failed" && !this.store.hasInboxDedupKey(wake.dedupKey);
+  }
+
+  /** A pushed event has no open session, so one is opened only for a new failed run. */
+  private async enrichLive(wake: Wake, registration: Registration): Promise<EnrichedWake> {
+    if (!this.needsReason(wake)) return { wake };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<EnrichedWake>((resolve) => {
+      timer = setTimeout(() => resolve({ wake }), PUSH_READ_TIMEOUT_MS);
+    });
+    try {
+      return await Promise.race([this.openAndEnrich(wake, registration), deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async openAndEnrich(wake: Wake, registration: Registration): Promise<EnrichedWake> {
+    let session: BridgeSession | undefined;
+    try {
+      session = await this.deps.openSession();
+      return await this.enrichFailedWake(session, wake, registration);
+    } catch {
+      return { wake };
+    } finally {
+      await session?.close().catch(() => undefined);
+    }
+  }
+
+  /** Read the reason and the current title of a failed run. The wake goes out as it came when that fails. */
+  private async enrichFailedWake(
+    session: BridgeSession,
+    wake: Wake,
+    registration: Registration,
+  ): Promise<EnrichedWake> {
+    if (!isSettledWake(wake) || !this.needsReason(wake)) return { wake };
+    try {
+      const { environmentId, threadId } = registration;
+      const read = await session.readThread({ environmentId, threadId });
+      if (!read.available) return { wake };
+      const { view } = read;
+      const error = errorForRun(view, wake.body.runId) ?? wake.body.error;
+      const projectId = view.projectId ?? wake.body.projectId;
+      return { wake: { ...wake, body: { ...wake.body, projectId, ...(error ? { error } : {}) } }, view };
+    } catch {
+      this.logLine(`failed run sent without a thread read thread=${registration.threadId}`);
+      return { wake };
+    }
   }
 
   private maybeEnrollFromEvent(event: PollEvent): void {
@@ -423,7 +484,7 @@ export class SyncEngine {
         await this.compensate(session, selection.watch);
         compensatedAll = true;
       }
-      const accepted = this.acceptPage(name, page, selection.watch);
+      const accepted = await this.acceptPage(session, name, page, selection.watch);
       this.logLine(`poll type=${name} events=${page.events.length} accepted=${accepted} truncated=${page.truncated}`);
       await this.delivery.drain();
     }
@@ -432,10 +493,14 @@ export class SyncEngine {
     }
   }
 
-  private acceptPage(name: PollSelection["pollTypes"][number], page: PollPage, watch: PollSelection["watch"]): number {
-    const now = iso(this.clock);
+  private async acceptPage(
+    session: BridgeSession,
+    name: PollSelection["pollTypes"][number],
+    page: PollPage,
+    watch: PollSelection["watch"],
+  ): Promise<number> {
     const current = this.store.listRegistrations();
-    const found: Array<{ wake: Wake; registration: Registration }> = [];
+    const found: Array<EnrichedWake & { registration: Registration }> = [];
     for (const event of page.events) {
       const ingress = ingestEvent({
         claimedType: name,
@@ -449,8 +514,10 @@ export class SyncEngine {
         continue;
       }
       if (ingress.disposition === "ignore" || ingress.disposition === "child_activity") continue;
-      found.push({ wake: ingress.wake, registration: ingress.registration });
+      const { wake, registration } = ingress;
+      found.push({ ...(await this.enrichFailedWake(session, wake, registration)), registration });
     }
+    const now = iso(this.clock);
     return this.store.transaction(() => {
       const rows = this.store.listRegistrations();
       let count = 0;
@@ -458,9 +525,10 @@ export class SyncEngine {
         const index = rows.findIndex((row) => sameRegistration(row, item.registration));
         const registration = index >= 0 ? rows[index] : item.registration;
         if (!registration) continue;
-        const routed = this.routedWake(item.wake, registration);
+        const labelled = item.view ? withFreshLabels(registration, item.view) : registration;
+        const routed = this.routedWake(item.wake, labelled);
         if (!this.store.acceptWake(routed.wake, now, routed.target)) continue;
-        const next = nextRegistration(registration, item.wake);
+        const next = nextRegistration(registration, item.wake, item.view);
         this.store.upsertRegistration(next);
         this.retireIfDone(next, watch, now);
         if (index >= 0) rows[index] = next;
@@ -510,7 +578,7 @@ export class SyncEngine {
       }
       let next = registration;
       for (const wake of visible) {
-        queued.push(this.routedWake(wake, registration));
+        queued.push(this.routedWake(wake, withFreshLabels(registration, read.view)));
         next = nextRegistration(next, wake, read.view);
       }
       updates.push({ ...next, snapshotted: !readAgain });

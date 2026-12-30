@@ -504,6 +504,10 @@ export class SqlStore implements McpOAuthStore {
     );
   }
 
+  hasInboxDedupKey(dedupKey: string): boolean {
+    return this.query("SELECT 1 AS hit FROM inbox WHERE dedup_key = ?", dedupKey).length > 0;
+  }
+
   acceptWake(wake: Wake, acceptedAt: string, webhookTarget: string | null = null): boolean {
     const eventId = wake.body.eventId;
     if (eventId) {

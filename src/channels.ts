@@ -141,9 +141,17 @@ export function formatHumanWake(body: Wake["body"] | DaemonPingBody | ReauthAler
       const title = routedTitle(body);
       const link = httpsLink(body.link);
       const heading = body.outcome === "completed" ? "Coding round finished" : "Coding round ended";
+      const error = body.error?.trim() ?? "";
       return {
         title: cleanTitle(`${heading}: ${title}`),
-        text: joinLines([heading, title, `Notice: ${body.notice.class}`, `Outcome: ${body.outcome}`, link]),
+        text: joinLines([
+          heading,
+          title,
+          `Notice: ${body.notice.class}`,
+          `Outcome: ${body.outcome}`,
+          error.length > 0 ? `Error: ${error}` : undefined,
+          link,
+        ]),
         tag: body.outcome === "completed" ? "white_check_mark" : "warning",
         ...(link ? { link } : {}),
       };

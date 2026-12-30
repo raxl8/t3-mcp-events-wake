@@ -1,4 +1,4 @@
-import { earlierItemsPosition, parseThreadRead, withSecretRequests } from "./domain.ts";
+import { earlierItemsPosition, parseThreadRead, withRunErrors, withSecretRequests } from "./domain.ts";
 import { THREAD_READ_TOOL, THREAD_WAIT_TOOL, schemaHasInput, threadReadArguments } from "./protocol.ts";
 import {
   ReauthRequiredError,
@@ -70,7 +70,7 @@ export async function requestThreadRead(
   const { activeRunId } = view;
   if (activeRunId === null || !schemaHasInput(tool.inputSchema, "beforePosition")) return { available: true, view };
 
-  let { pendingRequests } = view;
+  let { pendingRequests, runErrors = [] } = view;
   let previous = Number.POSITIVE_INFINITY;
   for (let page = 0; page < MAX_THREAD_READ_EXTRA_PAGES; page += 1) {
     const position = earlierItemsPosition(payload, activeRunId);
@@ -83,13 +83,14 @@ export async function requestThreadRead(
       if (mapped instanceof ReauthRequiredError) throw mapped;
       break;
     }
-    const older = parseThreadRead(payload)?.pendingRequests ?? [];
+    const older = parseThreadRead(payload);
+    runErrors = withRunErrors(older?.runErrors ?? [], runErrors);
     pendingRequests = withSecretRequests(
       pendingRequests,
-      older.filter((request) => request.kind === "secret_request"),
+      (older?.pendingRequests ?? []).filter((request) => request.kind === "secret_request"),
     );
   }
-  return { available: true, view: { ...view, pendingRequests } };
+  return { available: true, view: { ...view, pendingRequests, ...(runErrors.length > 0 ? { runErrors } : {}) } };
 }
 
 /** Ask T3 whether a thread and its delegated work settled. Only a re-authorization failure throws. */
