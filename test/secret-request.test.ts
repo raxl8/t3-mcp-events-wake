@@ -306,8 +306,8 @@ test("a held thread reports a secret of a later run with its own run, kind, and 
     bridge.t3.read = reading([{ ...SECRET, runId: run2 }], ["completed", "running"]);
     bridge.t3.wait = { threadId: THREAD, runId: RUN1, status: "completed", timedOut: true };
     const posts = await bridge.settle(settledEvent(1, {}, THREAD), 3);
-    assert.deepEqual(ids(posts), ASKED);
-    assert.deepEqual([posts[0]?.kind, posts[0]?.requestTitle, posts[0]?.runId], ["secret_request", SECRET.title, run2]);
+    assert.deepEqual(ids(posts), [SETTLED, ...ASKED]);
+    assert.deepEqual([posts[1]?.kind, posts[1]?.requestTitle, posts[1]?.runId], ["secret_request", SECRET.title, run2]);
     assert.equal(bridge.held().length, 1);
   });
 });
@@ -393,7 +393,8 @@ test("a held registration for one run ignores another run's secret", async () =>
         bridge.t3.read = secondAsks();
         bridge.t3.wait = { ...answered(1), threadId: THREAD, runId: RUN1, resultRun: undefined, timedOut };
         const trigger = runId === null || runId === RUN1 ? 1 : 2;
-        assert.deepEqual(ids(await bridge.settle(settledEvent(trigger, {}, THREAD), 3)), expected);
+        const own = [["thread.run_settled", null]];
+        assert.deepEqual(ids(await bridge.settle(settledEvent(trigger, {}, THREAD), 3)), [...own, ...expected]);
         assert.equal(bridge.held().length, 1);
       });
     }
@@ -407,7 +408,7 @@ test("a question that ends the wait does not hide a secret card beside it", asyn
     bridge.t3.wait = { threadId: THREAD, runId: RUN2, status: "running", timedOut: false, ...question };
     bridge.t3.read = new TransientError("network");
     const first = await bridge.settle(settledEvent(1, {}, THREAD));
-    assert.deepEqual(ids(first), [["thread.needs_input", "q1"]], "a failed read keeps the question");
+    assert.deepEqual(ids(first), [["thread.run_settled", null], ["thread.needs_input", "q1"]], "a failed read keeps the question");
     bridge.t3.read = secondAsks({ ...question, pendingRequestCount: 1 });
     const posts = await bridge.cycle([], 3);
     assert.deepEqual(posts.map((post) => [post.kind, post.requestId, post.requestTitle, post.runId]), [
@@ -440,7 +441,7 @@ test("an open secret keeps the hold through failed waits, without counting them"
     bridge.register(THREAD, { lastKnownStatus: "running" });
     bridge.t3.wait = NETWORK;
     bridge.t3.read = secondAsks();
-    assert.deepEqual(ids(await bridge.settle(settledEvent(1, {}, THREAD), 5)), ASKED);
+    assert.deepEqual(ids(await bridge.settle(settledEvent(1, {}, THREAD), 5)), [SETTLED, ...ASKED]);
     assert.equal(bridge.held()[0]?.probeFailures, 0);
   });
 });
