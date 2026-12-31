@@ -74,7 +74,7 @@ test("a thread held behind a pull request watch wakes at once when its next run 
     bridge.register(PARENT, { title: null });
     bridge.t3.wait = { ...working, runId: run(1) };
     bridge.t3.read = reading(["completed"], [], { status: "waiting", pendingBackgroundTasks: [PR_WATCH] });
-    assert.deepEqual(await bridge.settle(settledEvent(1)), []);
+    assert.deepEqual((await bridge.settle(settledEvent(1))).map(facts), [[PARENT, run(1), "completed", undefined, undefined]]);
     assert.equal(bridge.held().length, 1);
 
     bridge.t3.read = reading(["completed", "failed"], [errorItem(2)], {
@@ -130,7 +130,7 @@ test("a wait that answers with a failure ends a hold despite an open pull reques
       bridge.register();
       bridge.t3.wait = working;
       bridge.t3.read = reading(["completed"], [], { pendingBackgroundTasks: [PR_WATCH] });
-      assert.deepEqual(await bridge.settle(settledEvent(1)), []);
+      assert.deepEqual((await bridge.settle(settledEvent(1))).map((post) => post.runId), [run(1)]);
       bridge.t3.wait = answered(2, "failed");
       bridge.t3.read = reading(["completed", "failed"], [errorItem(2)], { status, pendingBackgroundTasks: [PR_WATCH] });
       assert.deepEqual((await bridge.cycle([], 3)).map(facts), [failure(2)], status);
@@ -171,10 +171,10 @@ test("a completed answer still waits for an open pull request watch", async () =
     bridge.register();
     bridge.t3.wait = answered(1);
     bridge.t3.read = reading(["completed"], [], { pendingBackgroundTasks: [PR_WATCH] });
-    assert.deepEqual(await bridge.settle(settledEvent(1), 3), []);
+    assert.deepEqual((await bridge.settle(settledEvent(1), 3)).map(facts), [[PARENT, run(1), "completed", "fixture", undefined]]);
     assert.equal(bridge.held().length, 1);
     bridge.t3.read = reading(["completed"]);
-    assert.deepEqual((await bridge.cycle()).map(facts), [[PARENT, run(1), "completed", TITLE, undefined]]);
+    assert.deepEqual(await bridge.cycle(), [], "already announced when it settled");
   });
 });
 
@@ -191,7 +191,7 @@ test("a failure that only a read shows ends the hold of an earlier turn", async 
       bridge.register();
       bridge.t3.wait = working;
       bridge.t3.read = reading(["completed"], [], { pendingBackgroundTasks: [SUBAGENT] });
-      assert.deepEqual(await bridge.settle(settledEvent(1)), [], name);
+      assert.deepEqual((await bridge.settle(settledEvent(1))).map((post) => post.runId), [run(1)], name);
       bridge.t3.wait = wait;
       bridge.t3.read = reading(["completed", "failed"], [errorItem(2)], { pendingBackgroundTasks: [SUBAGENT] });
       const settles = (await bridge.cycle([], 3)).filter((post) => post.eventType === "thread.run_settled");
@@ -205,10 +205,10 @@ test("a read that lags behind the held turn does not end its hold with an older 
     bridge.register();
     bridge.t3.wait = working;
     bridge.t3.read = reading(["failed"], [errorItem(1)]);
-    assert.deepEqual(await bridge.settle(settledEvent(2), 2), []);
+    assert.deepEqual((await bridge.settle(settledEvent(2), 2)).map(facts), [[PARENT, run(2), "completed", "fixture", undefined]]);
     bridge.t3.wait = answered(2);
     bridge.t3.read = reading(["failed", "completed"], [errorItem(1)]);
-    assert.deepEqual((await bridge.cycle()).map(facts), [[PARENT, run(2), "completed", TITLE, undefined]]);
+    assert.deepEqual(await bridge.cycle(), [], "already announced, and the older failure is not this turn");
   });
 });
 
@@ -376,7 +376,7 @@ test("a proven failure keeps the thread registered while a pull request watch is
     bridge.register();
     bridge.t3.wait = working;
     bridge.t3.read = reading(["completed"], [], { pendingBackgroundTasks: [PR_WATCH] });
-    assert.deepEqual(await bridge.settle(settledEvent(1)), []);
+    assert.deepEqual(short(await bridge.settle(settledEvent(1))), ["1/completed/-"]);
     bridge.t3.wait = answered(2, "failed");
     bridge.t3.read = reading(["completed", "failed"], [reason(2)], { pendingBackgroundTasks: [PR_WATCH] });
     assert.deepEqual(short(await bridge.cycle()), ["2/failed/reason 2"]);
@@ -433,7 +433,7 @@ test("a retry does not hide a failure from a held turn", async () => {
     bridge.register();
     bridge.t3.wait = working;
     bridge.t3.read = reading(["completed"], [], { pendingBackgroundTasks: [PR_WATCH] });
-    assert.deepEqual(await bridge.settle(settledEvent(1)), []);
+    assert.deepEqual(short(await bridge.settle(settledEvent(1))), ["1/completed/-"]);
     bridge.t3.read = reading(["completed", "failed", "running"], [reason(2)], { pendingBackgroundTasks: [PR_WATCH] });
     assert.deepEqual(short(await bridge.cycle([], 3)), ["2/failed/reason 2"]);
     bridge.t3.wait = answered(3);
@@ -468,7 +468,7 @@ test("a failure that arrives behind a later held turn is sent at once and leaves
       bridge.t3.wait = working;
       const read = reading(["failed", "completed"], [reason(1)], { pendingBackgroundTasks: [PR_WATCH] });
       bridge.t3.read = read;
-      assert.deepEqual(await bridge.settle(settledEvent(2)), [], name);
+      assert.deepEqual(short(await bridge.settle(settledEvent(2))), ["2/completed/-"], name);
       const before = bridge.store.listRegistrations();
       if (broken) bridge.t3.read = new TransientError("network");
       const posts = await bridge.settle(failedEvent(1));
@@ -478,7 +478,7 @@ test("a failure that arrives behind a later held turn is sent at once and leaves
       assert.deepEqual(bridge.store.listRegistrations(), before, name);
       bridge.t3.wait = answered(2);
       bridge.t3.read = reading(["failed", "completed"], [reason(1)]);
-      assert.deepEqual(short(await bridge.cycle([], 2)), ["2/completed/-"], name);
+      assert.deepEqual(await bridge.cycle([], 2), [], "run 2 was announced when it settled");
     });
   }
   await withBridge(async (bridge) => {
@@ -495,7 +495,7 @@ test("a failure that arrives behind a later held turn is sent at once and leaves
 test("a read error on the first of two turns on one page does not lose its failure", async () => {
   for (const [second, tasks, expected] of [
     ["failed", [], ["1/failed/reason 1", "2/failed/reason 2"]],
-    ["completed", [PR_WATCH], ["1/failed/reason 1"]],
+    ["completed", [PR_WATCH], ["2/completed/-", "1/failed/reason 1"]],
   ] as const) {
     await withBridge(async (bridge) => {
       bridge.register();
@@ -511,7 +511,7 @@ test("a read error on the first of two turns on one page does not lose its failu
       assert.deepEqual(heldRuns(bridge), second === "completed" ? [run(2)] : []);
       bridge.t3.wait = answered(2);
       bridge.t3.read = reading(["failed", second], [reason(1), reason(2)]);
-      const rest = second === "completed" ? ["2/completed/-"] : [];
+      const rest: string[] = [];
       assert.deepEqual(short(await bridge.settle(failedEvent(1), 2)), rest, "each run wakes once");
     });
   }
@@ -725,7 +725,8 @@ test("every path that sends a failed run finds its reason behind newer runs", as
     },
     "late event": async (bridge, last) => {
       failedBehindNewerRuns(bridge, last, [PR_WATCH]);
-      assert.deepEqual(await bridge.settle(settledEvent(newest(last))), []);
+      const announced = [newest(last) + "/completed/-"];
+      assert.deepEqual(short(await bridge.settle(settledEvent(newest(last)))), announced);
       assert.equal(bridge.held().length, 1);
       return bridge.settle(failedEvent(2));
     },
@@ -742,7 +743,8 @@ test("every path that sends a failed run finds its reason behind newer runs", as
       await withBridge(async (bridge) => {
         bridge.register();
         bridge.t3.wait = working;
-        assert.deepEqual(short(await path(bridge, last)), WITH_REASON, `${name}, ${last}`);
+        const early = name === "covered turn" ? [newest(last) + "/completed/-"] : [];
+        assert.deepEqual(short(await path(bridge, last)), [...early, ...WITH_REASON], `${name}, ${last}`);
       }, name === "active thread check" ? EVERY_CYCLE : {});
     }
   }
@@ -760,7 +762,7 @@ test("a check of a held turn finds the reason of a later failure behind newer ru
         bridge.register();
         bridge.t3.wait = working;
         bridge.t3.read = reading(["completed"], [], { pendingBackgroundTasks: [SUBAGENT] });
-        assert.deepEqual(await bridge.settle(settledEvent(1)), [], name);
+        assert.deepEqual(short(await bridge.settle(settledEvent(1))), ["1/completed/-"], name);
         bridge.t3.wait = wait;
         failedBehindNewerRuns(bridge, last, [SUBAGENT]);
         assert.deepEqual(short(await bridge.cycle()), WITH_REASON, `${name}, ${last}`);

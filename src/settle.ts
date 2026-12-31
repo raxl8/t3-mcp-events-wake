@@ -549,6 +549,56 @@ function deliverFailure(
   });
 }
 
+/**
+ * Send a held turn's settle now instead of waiting for its delegated work.
+ * The hold stays, so the thread stays registered and its delegated work is
+ * still followed. The inbox keeps the later workstream wake of the same run
+ * from sending it twice. Threads routed to the Side webhook keep the old rule.
+ */
+export function announceHeldSettle(ctx: SettleContext, held: HeldWorkstream): boolean {
+  const { store, config, log } = ctx;
+  return store.transaction(() => {
+    const live = liveHold(ctx, held);
+    if (!live) return false;
+    const registration = currentRegistration(store, held);
+    if (!registration) return false;
+    let announced = false;
+    // Only the held turn itself. Turns it replaced before this rule are history, and
+    // a burst of them at startup would wake the receiver for old news. An older turn
+    // that arrives while held is announced by its own event.
+    for (const wake of [live.triggerWake]) {
+      if (wake.body.outcome === "failed") continue;
+      if (store.hasInboxDedupKey(wake.dedupKey)) continue;
+      if (!allows(config.whitelist, registration, wake.body.runId)) continue;
+      const target = targetFor(config, registration, wake.body.projectId);
+      if (target === "side") continue;
+      const routed = withRouting(wake, registration);
+      if (!store.acceptWake(routed, iso(ctx.clock), target, true)) continue;
+      log.log("workstream announced thread=" + held.threadId + " run=" + wake.body.runId + " while held");
+      announced = true;
+    }
+    return announced;
+  });
+}
+
+/** Send an older turn that arrived while a later turn is held. The hold itself stays as it is. */
+export function announceOlderSettle(ctx: SettleContext, held: HeldWorkstream, wake: SettledWake): boolean {
+  const { store, config, log } = ctx;
+  return store.transaction(() => {
+    if (!liveHold(ctx, held)) return false;
+    const registration = currentRegistration(store, held);
+    if (!registration) return false;
+    if (store.hasInboxDedupKey(wake.dedupKey)) return false;
+    if (!allows(config.whitelist, registration, wake.body.runId)) return false;
+    const target = targetFor(config, registration, wake.body.projectId);
+    if (target === "side") return false;
+    const routed = withRouting(wake, registration);
+    if (!store.acceptWake(routed, iso(ctx.clock), target, true)) return false;
+    log.log("workstream announced thread=" + held.threadId + " run=" + wake.body.runId + " behind a later held run");
+    return true;
+  });
+}
+
 /** Whether a later run than this one is held for the registration. */
 export function isBehindHold(ctx: SettleContext, registration: Registration, wake: SettledWake): boolean {
   const held = heldFor(ctx.store, registration, ctx.log);
@@ -772,10 +822,13 @@ export async function recheckHeldWorkstreams(
   const { config, store } = ctx;
   const intervalMs = config.workstreamRecheckIntervalMs ?? DEFAULT_WORKSTREAM_RECHECK_INTERVAL_MS;
   let count = 0;
+  let announced = false;
   for (const held of store.listHeldWorkstreams(reportMalformed(ctx.log))) {
     if (ctx.signal?.aborted) return count;
     if (options.threadIds && !options.threadIds.has(held.threadId)) continue;
     const key = registrationKey(held);
+    // A hold that began before this rule, or whose turn was replaced while held, still owes its settle.
+    if (announceHeldSettle(ctx, held)) announced = true;
     if (!options.forceAll) {
       if (options.checked?.has(key)) continue;
       if (intervalMs > 0 && ctx.clock.now() - Date.parse(held.lastCheckedAt) < intervalMs) continue;
@@ -790,6 +843,7 @@ export async function recheckHeldWorkstreams(
     options.checked?.add(key);
     await evaluateHeldSettle(ctx, held);
   }
+  if (announced) count = Math.max(count, 1);
   if (count > 0 && options.trigger !== "periodic") {
     ctx.log.log(`workstream recheck trigger=${options.trigger} threads=${count}`);
   }

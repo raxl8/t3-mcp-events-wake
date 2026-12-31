@@ -58,6 +58,8 @@ import {
   deliverLateFailure,
   evaluateHeldSettle,
   hasNewerRun,
+  announceHeldSettle,
+  announceOlderSettle,
   holdSettle,
   isBehindHold,
   isHeld,
@@ -703,7 +705,10 @@ async function settleLive(
     return deliverLateFailure(ctx, registration, wake);
   }
   checked.add(registrationKey(registration));
-  return evaluateHeldSettle(ctx, holdSettle(store, registration, wake, iso(ctx.clock), ctx.log));
+  const behind = wake.body.outcome !== "failed" && isBehindHold(ctx, registration, wake);
+  const held = holdSettle(store, registration, wake, iso(ctx.clock), ctx.log);
+  const announced = behind ? announceOlderSettle(ctx, held, wake) : announceHeldSettle(ctx, held);
+  return (await evaluateHeldSettle(ctx, held)) || announced;
 }
 
 async function readPage(
@@ -1021,6 +1026,7 @@ async function compensate(
   if (pending.length > 0) await drain(input, cooled, guard);
   const context: SettleContext = { config, store, clock: input.clock, log, signal: input.signal, session, watch };
   for (const item of pending) {
+    announceHeldSettle(context, item.held);
     await evaluateHeldSettle(context, item.held, { facts: item.view, deferRetire: item.deferRetire });
     if (input.signal?.aborted) return deferred;
   }

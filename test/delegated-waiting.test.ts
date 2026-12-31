@@ -144,7 +144,7 @@ test("a held thread asks only when input is pending, both when the wait times ou
         bridge.register(LIVE);
         bridge.t3.wait = wait;
         bridge.t3.read = read;
-        assert.deepEqual(await bridge.settle(settledEvent(5, {}, LIVE), 3), [], name);
+        assert.deepEqual(brief(await bridge.settle(settledEvent(5, {}, LIVE), 3)), SETTLED, name);
         assert.equal(bridge.held().length, 1, name);
       });
     }
@@ -154,19 +154,26 @@ test("a held thread asks only when input is pending, both when the wait times ou
         bridge.t3.wait = wait;
         bridge.t3.read = read;
         const wakes = await bridge.settle(settledEvent(5, {}, LIVE), 3);
-        assert.deepEqual(wakes.map((wake) => [wake.eventType, wake.requestId]), [["thread.needs_input", requestId]], name);
+        assert.deepEqual(
+          wakes.map((wake) => [wake.eventType, wake.requestId]),
+          [
+            ["thread.run_settled", null],
+            ["thread.needs_input", requestId],
+          ],
+          name,
+        );
         assert.equal(bridge.held().length, 1, name);
       });
     }
   }
 });
 
-test("a live settle with delegated work stays silent until that work ends, then wakes once", async () => {
+test("a live settle with delegated work wakes at once, stays held, and is not sent again when that work ends", async () => {
   await withBridge(async (bridge) => {
     bridge.register(LIVE);
     bridge.t3.read = delegating;
     bridge.t3.wait = timedOut;
-    assert.deepEqual(await bridge.settle(settledEvent(5, {}, LIVE), 3), []);
+    assert.deepEqual(brief(await bridge.settle(settledEvent(5, {}, LIVE), 3)), SETTLED);
     assert.equal(bridge.held()[0]?.lastReason, "delegated work still active");
     bridge.t3.wait = answered;
     assert.deepEqual(await bridge.cycle([], 2), [], "the read after the wait still shows the task");
@@ -174,8 +181,7 @@ test("a live settle with delegated work stays silent until that work ends, then 
     assert.equal(bridge.held().length, 1);
 
     bridge.t3.read = finished;
-    const wakes = await bridge.cycle([], 3);
-    assert.deepEqual(wakes.map((wake) => [wake.eventType, wake.runId]), [["thread.run_settled", RUN5]]);
+    assert.deepEqual(await bridge.cycle([], 3), [], "already announced when it settled");
     assert.deepEqual(bridge.held(), []);
   });
 });
@@ -186,15 +192,14 @@ test("a gap snapshot with delegated work keeps the thread and wakes once after t
       registerRetirable(bridge);
       bridge.t3.read = delegating;
       bridge.t3.wait = answered;
-      assert.deepEqual(await bridge.cycle([GAP], 3), []);
+      assert.deepEqual(brief(await bridge.cycle([GAP], 3)), SETTLED);
       const row = bridge.store.listRegistrations()[0];
       assert.equal(row?.lastKnownStatus, "running");
       assert.equal(row?.prWatchEnded, false);
 
       // T3 sent the settle of run 5 inside the gap, so no event announces the end of the task.
       bridge.t3.read = finished;
-      const wakes = await bridge.cycle([], 3);
-      assert.deepEqual(wakes.map((wake) => [wake.eventType, wake.runId]), [["thread.run_settled", RUN5]]);
+      assert.deepEqual(await bridge.cycle([], 3), [], "already announced from the gap snapshot");
       const reads = bridge.t3.reads.length;
       assert.deepEqual(await bridge.cycle([], 3), []);
       assert.equal(bridge.t3.reads.length, reads, "a delivered thread is not read again");
@@ -242,10 +247,13 @@ test("a question found with a withheld settle does not cancel that settle", asyn
           pendingRequests: [{ requestId: "q-1", kind: "approval" }],
           pendingBackgroundTasks: [SUBAGENT],
         });
-        assert.deepEqual(brief(await bridge.cycle([GAP], 3)), [["thread.needs_input", "q-1"]]);
+        assert.deepEqual(brief(await bridge.cycle([GAP], 3)), [
+          ["thread.needs_input", "q-1"],
+          ["thread.run_settled", RUN5],
+        ]);
         bridge.t3.wait = wait === timedOut ? answered : UNSUPPORTED;
         bridge.t3.read = finished;
-        assert.deepEqual(brief(await bridge.cycle([], 3)), SETTLED);
+        assert.deepEqual(await bridge.cycle([], 3), []);
         assert.deepEqual(bridge.store.listRegistrations(), []);
       },
       { autoUnregister: true },
@@ -259,7 +267,7 @@ test("a watch that ends during delegated work neither cancels the settle nor kee
       bridge.register(LIVE, { link: "https://github.com/acme/widget/pull/1" });
       bridge.t3.read = delegating;
       bridge.t3.wait = timedOut;
-      assert.deepEqual(await bridge.cycle([GAP]), []);
+      assert.deepEqual(brief(await bridge.cycle([GAP])), SETTLED);
       const ended = watchEvent("w-1", "acme/widget#1 merged", { threadId: LIVE, watchEnded: true });
       assert.equal((await bridge.cycle([{ type: "pr.watch_wake", events: [ended] }])).length, 1);
       assert.deepEqual(await bridge.cycle([GAP]), []);
@@ -267,7 +275,7 @@ test("a watch that ends during delegated work neither cancels the settle nor kee
 
       bridge.t3.read = finished;
       bridge.t3.wait = answered;
-      assert.deepEqual(brief(await bridge.cycle([], 3)), SETTLED);
+      assert.deepEqual(await bridge.cycle([], 3), []);
       assert.deepEqual(bridge.store.listRegistrations(), []);
     },
     { autoUnregister: true },
@@ -300,7 +308,7 @@ test("snapshot recovery keeps watching for delegated questions", async () => {
     bridge.register(LIVE);
     bridge.t3.read = delegating;
     bridge.t3.wait = timedOut;
-    assert.deepEqual(await bridge.cycle([GAP]), []);
+    assert.deepEqual(brief(await bridge.cycle([GAP])), SETTLED);
 
     const child = inputEvent("q-child", { parentThreadId: LIVE, isSubagentChild: true }, "thread:delegated-task:1");
     const wakes = await bridge.cycle([{ type: "thread.needs_input", events: [child] }]);
@@ -311,7 +319,7 @@ test("snapshot recovery keeps watching for delegated questions", async () => {
 
     bridge.t3.read = finished;
     bridge.t3.wait = answered;
-    assert.deepEqual(brief(await bridge.cycle([], 2)), SETTLED);
+    assert.deepEqual(await bridge.cycle([], 2), []);
   });
 });
 
@@ -320,12 +328,12 @@ test("a registration for one run keeps its settle while the thread works on a ne
     bridge.register(LIVE, { runId: RUN5 });
     bridge.t3.read = readPayload([...FIVE, "running"], { pendingBackgroundTasks: [SUBAGENT] }, LIVE);
     bridge.t3.wait = timedOut;
-    assert.deepEqual(await bridge.cycle([GAP], 3), []);
+    assert.deepEqual(brief(await bridge.cycle([GAP], 3)), SETTLED);
     assert.equal(bridge.held()[0]?.triggerRunId, RUN5);
 
     bridge.t3.read = readPayload([...FIVE, "completed"], { pendingBackgroundTasks: [] }, LIVE);
     bridge.t3.wait = answered;
-    assert.deepEqual(brief(await bridge.cycle([], 3)), SETTLED);
+    assert.deepEqual(await bridge.cycle([], 3), []);
   });
 });
 
@@ -344,10 +352,10 @@ test("a check without a usable answer never ends a hold while delegated work sho
         bridge.t3.read = delegating;
         bridge.t3.wait = wait;
         const page = { type: "thread.run_settled" as const, ...(start ? { events: [start] } : { truncated: true }) };
-        assert.deepEqual(await bridge.cycle([page], 5), [], name);
+        assert.deepEqual(brief(await bridge.cycle([page], 5)), SETTLED, name);
         assert.equal(bridge.held()[0]?.probeFailures, 0, name);
         bridge.t3.read = finished;
-        assert.deepEqual(brief(await bridge.cycle([], 4)), SETTLED, name);
+        assert.deepEqual(await bridge.cycle([], 4), [], name);
       });
     }
   }
@@ -357,14 +365,14 @@ test("one failed read does not end a hold on a server without t3_thread_wait", a
   await withBridge(async (bridge) => {
     bridge.register(LIVE);
     bridge.t3.read = delegating;
-    assert.deepEqual(await bridge.settle(settledEvent(5, {}, LIVE)), []);
+    assert.deepEqual(brief(await bridge.settle(settledEvent(5, {}, LIVE))), SETTLED);
     bridge.t3.read = new TransientError("network");
     assert.deepEqual(await bridge.cycle(), []);
     bridge.t3.read = delegating;
     assert.deepEqual(await bridge.cycle(), []);
     assert.equal(bridge.held()[0]?.probeFailures, 0);
     bridge.t3.read = new TransientError("network");
-    assert.deepEqual(brief(await bridge.cycle([], 3)), SETTLED, "repeated failures still reach the limit");
+    assert.deepEqual(await bridge.cycle([], 3), [], "the fallback ends the hold without a second wake");
   });
 });
 
@@ -373,12 +381,12 @@ test("a fresh settle outlives long delegated work, and one found too late is onl
     bridge.register(LIVE);
     bridge.t3.read = delegating;
     bridge.t3.wait = timedOut;
-    assert.deepEqual(await bridge.cycle([GAP]), []);
+    assert.deepEqual(brief(await bridge.cycle([GAP])), SETTLED);
     bridge.now += 31 * 60_000;
     assert.deepEqual(await bridge.cycle(), []);
     bridge.t3.read = finished;
     bridge.t3.wait = answered;
-    assert.deepEqual(brief(await bridge.cycle([], 2)), SETTLED);
+    assert.deepEqual(await bridge.cycle([], 2), []);
   });
   await withBridge(async (bridge) => {
     bridge.register(LIVE);
@@ -401,7 +409,7 @@ test("a run parked on delegated work under an idle header is followed until it e
     bridge.register(LIVE);
     bridge.t3.read = parked();
     bridge.t3.wait = answered;
-    assert.deepEqual(await bridge.cycle([GAP], 3), []);
+    assert.deepEqual(await bridge.cycle([GAP], 3), [], "a parked run has not settled yet");
     const reads = bridge.t3.reads.length;
     assert.deepEqual(await bridge.cycle([], 2), []);
     assert.equal(bridge.t3.reads.length, reads + 2);
@@ -413,7 +421,7 @@ test("a run parked on delegated work under an idle header is followed until it e
     bridge.register(LIVE);
     bridge.t3.read = parked();
     bridge.t3.wait = { ...answered, resultRun: undefined };
-    assert.deepEqual(await bridge.settle(settledEvent(5, {}, LIVE), 4), []);
+    assert.deepEqual(brief(await bridge.settle(settledEvent(5, {}, LIVE), 4)), SETTLED);
     assert.equal(bridge.held().length, 1);
   });
 });
@@ -428,7 +436,7 @@ test("a legacy run status alone is a question on every path", async () => {
       bridge.t3.read = read;
       bridge.t3.wait = wait;
       const wakes = await bridge.settle(settledEvent(5, {}, LIVE), 3);
-      assert.deepEqual(wakes.map((wake) => wake.eventType), ["thread.needs_input"]);
+      assert.deepEqual(wakes.map((wake) => wake.eventType), ["thread.run_settled", "thread.needs_input"]);
       assert.equal(bridge.held().length, 1);
     });
   }

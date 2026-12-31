@@ -127,7 +127,7 @@ test("a turn with delegated work wakes once, for the run that answers", async ()
       t3.watch = "absent";
       bridge.register();
       t3.wait = working;
-      assert.deepEqual(await bridge.settle(settledEvent(2)), []);
+      assert.deepEqual((await bridge.settle(settledEvent(2))).map((wake) => wake.runId), [run(2)]);
       assert.equal(bridge.held().length, 1);
       assert.equal(store.listRegistrations().length, 1, "a held thread is not auto-unregistered");
       assert.equal(t3.waits[0]?.threadId, PARENT);
@@ -183,7 +183,7 @@ test("child activity rechecks the held parent at once and does not wake for the 
       await bridge.settle(childEvent);
       assert.equal(t3.waits.length, before + 2, "startup and child activity, while the periodic check is not due");
       assert.equal(bridge.held().length, 1);
-      assert.equal(bridge.posts.length, 0);
+      assert.deepEqual(bridge.posts.map((wake) => wake.runId), [run(2)], "only the parent's own settle");
     },
     { workstreamRecheckIntervalMs: 300_000 },
   );
@@ -196,7 +196,7 @@ test("a reply-less latest run is covered once it was seen before the wait", asyn
     t3.wait = answered(2);
     t3.read = readPayload(["completed", "completed", "completed"]);
     const wakes = await bridge.settle(settledEvent(3));
-    assert.deepEqual(wakes.map((wake) => wake.runId), [run(2)]);
+    assert.deepEqual(wakes.map((wake) => wake.runId), [run(3), run(2)]);
     assert.equal(store.listRegistrations()[0]?.settledRunId, run(3), "a snapshot must not see run 3 as new");
     assert.deepEqual(await bridge.settle(settledEvent(3)), []);
     assert.deepEqual(await bridge.cycle([{ type: "thread.run_settled", truncated: true }]), []);
@@ -213,7 +213,7 @@ test("a follow-up read that contradicts the proof keeps the thread held", async 
       bridge.register();
       bridge.t3.wait = answered(2);
       bridge.t3.read = contradiction;
-      assert.deepEqual(await bridge.settle(settledEvent(2)), [], name);
+      assert.deepEqual((await bridge.settle(settledEvent(2))).map((wake) => wake.runId), [run(2)], name);
       assert.equal(bridge.held().length, 1, name);
       bridge.t3.wait = answered(3);
       bridge.t3.read = readPayload(["completed", "completed", "completed"]);
@@ -253,10 +253,10 @@ test("repeated transient errors and rejected proofs fall back only at the limit"
       bridge.register();
       bridge.t3.wait = wait;
       bridge.t3.read = read;
-      assert.deepEqual(await bridge.settle(settledEvent(2)), [], name);
+      assert.deepEqual((await bridge.settle(settledEvent(2))).map((wake) => wake.runId), [run(2)], name);
       assert.deepEqual(await bridge.cycle(), [], name);
       assert.equal(bridge.held()[0]?.probeFailures, 2, name);
-      assert.deepEqual((await bridge.cycle()).map((wake) => wake.runId), [run(2)], name);
+      assert.deepEqual(await bridge.cycle(), [], name);
       assert.equal(bridge.logged(/workstream fallback .*3 failed checks/), true, name);
     });
   }
@@ -274,7 +274,7 @@ test("a good answer resets the failure count", async () => {
     bridge.t3.wait = transient;
     await bridge.cycle();
     assert.equal(bridge.held()[0]?.probeFailures, 1);
-    assert.equal(bridge.posts.length, 0);
+    assert.deepEqual(bridge.posts.map((wake) => wake.runId), [run(2)]);
   });
 });
 
@@ -292,7 +292,7 @@ test("shutdown during a check is not counted against the thread", async () => {
       };
       await bridge.cycle([], 1, stop.signal);
       assert.equal(bridge.held()[0]?.probeFailures, 0);
-      assert.equal(bridge.posts.length, 0);
+      assert.deepEqual(bridge.posts.map((wake) => wake.runId), [run(2)]);
     },
     { workstreamMaxProbeFailures: 1 },
   );
@@ -301,7 +301,7 @@ test("shutdown during a check is not counted against the thread", async () => {
 async function holdParent(bridge: Bridge): Promise<void> {
   bridge.register();
   bridge.t3.wait = working;
-  assert.deepEqual(await bridge.settle(settledEvent(2)), []);
+  assert.deepEqual((await bridge.settle(settledEvent(2))).map((wake) => wake.runId), [run(2)]);
 }
 
 test("questions and pull request wakes pass a held thread without releasing it", async () => {
@@ -348,7 +348,10 @@ test("an approval seen by the follow-up read wakes with its own kind", async () 
       pendingRequests: [{ requestId: "ok-1", kind: "approval" }],
     });
     const wakes = await bridge.settle(settledEvent(2));
-    assert.deepEqual(wakes.map((wake) => [wake.requestId, wake.kind]), [["ok-1", "approval"]]);
+    assert.deepEqual(wakes.map((wake) => [wake.requestId, wake.kind]), [
+      [null, null],
+      ["ok-1", "approval"],
+    ]);
     assert.equal(bridge.held().length, 1);
   });
 });
@@ -364,7 +367,7 @@ test("a watch that ends while the thread is held still lets it retire after deli
       assert.equal(bridge.store.listRegistrations().length, 1);
       bridge.t3.wait = answered(2);
       bridge.t3.read = readPayload(["completed", "completed"]);
-      assert.deepEqual((await bridge.cycle()).map((wake) => wake.runId), [run(2)]);
+      assert.deepEqual(await bridge.cycle(), [], "run 2 was announced when it settled");
       assert.equal(bridge.store.listRegistrations().length, 0);
     },
     { autoUnregister: true },
@@ -377,7 +380,7 @@ test("a replayed older turn does not replace the held one", async () => {
     await bridge.settle(settledEvent(1));
     assert.equal(bridge.held()[0]?.triggerRunId, run(2));
     bridge.t3.wait = { result: { available: false, reason: "unsupported" } };
-    assert.deepEqual((await bridge.cycle()).map((wake) => wake.runId), [run(2)]);
+    assert.deepEqual(await bridge.cycle(), [], "run 2 was announced when it settled");
   });
 });
 
